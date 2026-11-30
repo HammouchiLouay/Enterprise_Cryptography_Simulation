@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+certs/
+enterprise-data/
+enterprise-secrets/
+.idea/workspace.xml
+.idea/shelf/
+*.sqlite3

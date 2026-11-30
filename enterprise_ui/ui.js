@@ -1,0 +1,29 @@
+import {pictogram, pictogramTile} from './pictograms.js';
+
+export {pictogramTile};
+
+const icons = {
+  right:'<path d="m9 6 6 6-6 6"/>',
+  arrow:'<path d="M4 12h15m-6-6 6 6-6 6"/>',
+  close:'<path d="m6 6 12 12M18 6 6 18"/>', menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',
+  lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>'
+};
+
+export const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+export function icon(name, size = 19) {
+  if (!Object.hasOwn(icons, name)) return pictogram(name,size) || pictogram('file',size);
+  return `<svg class="glyph" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+}
+export const empty = (title,body='') => `<div class="empty">${icon('file',25)}<strong>${title}</strong>${body ? `<p>${body}</p>` : ''}</div>`;
+export const metric = (label,value,glyph,desc) => `<article class="metric"><div class="metric-top"><span>${label}</span>${pictogramTile(glyph,'metric-icon',23)}</div><strong>${value}</strong><span class="metric-note">${desc}</span></article>`;
+export const sectionHead = (title,desc,action='') => `<header class="panel-heading"><div><h2>${title}</h2>${desc ? `<p>${desc}</p>` : ''}</div>${action}</header>`;
+export function table(headers,rows,{numeric=[],footer,label,rowLabels=false}={}) {
+  const alignment = index => numeric.includes(index) ? ' class="numeric"' : '';
+  const body = rows.map(row=>`<tr>${row.map((cell,i)=>rowLabels && i===0
+    ? `<th scope="row">${cell}</th>` : `<td${alignment(i)}>${cell}</td>`).join('')}</tr>`).join('');
+  const total = footer ? `<tfoot><tr>${footer.map((cell,i)=>i===0
+    ? `<th scope="row">${cell}</th>` : `<td${alignment(i)}>${cell}</td>`).join('')}</tr></tfoot>` : '';
+  return `<div class="table-scroll"${label ? ` role="region" aria-label="${escapeHtml(label)}" tabindex="0"` : ''}><table>
+    <thead><tr>${headers.map((header,i)=>`<th scope="col"${alignment(i)}>${header || '<span class="sr-only">Actions</span>'}</th>`).join('')}</tr></thead>
+    <tbody>${body}</tbody>${total}</table></div>`;
+}
