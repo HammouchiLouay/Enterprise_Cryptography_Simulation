@@ -13,6 +13,8 @@ The simulator extends the HTTPS chat lab with a browser interface. Each departme
 
 Use a Python interpreter with TLS 1.3 support and install the existing requirements. On Windows, you can use the existing virtual environment in the lab folder.
 
+On Windows, double-click `Start_Enterprise.bat`: it creates the venv and certificate if missing, prints the access codes, opens the browser and starts the server.
+
 ```sh
 python -m pip install -r requirements.txt
 python Generate_TLS_Cert.py --out certs/enterprise
