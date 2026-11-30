@@ -1,4 +1,4 @@
-import {decrypt, encrypt, importSecret} from './envelopes.js';
+import {decrypt, encrypt, startKeyExchange} from './envelopes.js';
 import {escapeHtml as h, empty, icon, metric, pictogramTile, sectionHead, table} from './ui.js';
 
 const departments = {
@@ -139,10 +139,12 @@ function showLogin(message = '') {
     submit.disabled = true;
     setNotice(notice, '');
     try {
-      const {key, ...info} = await request('/api/session', {
-        data: {workspace: values.get('workspace'), code: values.get('code').trim()},
+      const exchange = await startKeyExchange();
+      const {server_key: serverKey, ...info} = await request('/api/session', {
+        data: {workspace: values.get('workspace'), code: values.get('code').trim(),
+               client_key: exchange.publicKey},
       });
-      session = {...info, key: await importSecret(key)};
+      session = {...info, key: await exchange.finish(serverKey, info.workspace)};
       codeField.value = '';
       delete document.documentElement.dataset.signedOut;
       document.documentElement.dataset.department = session.workspace;

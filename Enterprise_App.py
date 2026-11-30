@@ -19,7 +19,7 @@ from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 
-from Enterprise_Store import EncryptedStore, derive, encode, seal, unseal
+from Enterprise_Store import EncryptedStore, derive, encode, key_agreement, seal, unseal
 from HTTPS_Chat import tls_server_context
 
 DEPARTMENTS = ('it', 'hr', 'sales')
@@ -120,9 +120,13 @@ class Enterprise:
                 or not isinstance(code, str) or not re.fullmatch(r'[0-9a-f]{64}', code)
                 or not hmac.compare_digest(self.codes[workspace], code)):
             raise RequestError(401, 'The workspace or access code is incorrect.')
+        client_key = payload.get('client_key')
+        if not isinstance(client_key, str):
+            raise ValueError('A client key share is required.')
+        server_key, secret = key_agreement(base64.b64decode(client_key, validate=True), workspace)
         token = secrets.token_urlsafe(32)
         now = time.monotonic()
-        session = Session(workspace, secrets.token_bytes(32), now + SESSION_SECONDS)
+        session = Session(workspace, secret, now + SESSION_SECONDS)
         with self.lock:
             self.sessions = {key: value for key, value in self.sessions.items()
                              if value.expires > now}
@@ -130,7 +134,7 @@ class Enterprise:
                 raise RequestError(503, 'The lab has reached its active session limit.')
             self.sessions[token] = session
         categories, statuses = WORK.get(workspace, ([], []))
-        return {'token': token, 'key': base64.b64encode(session.secret).decode('ascii'),
+        return {'token': token, 'server_key': base64.b64encode(server_key).decode('ascii'),
                 'workspace': workspace, 'categories': categories, 'statuses': statuses,
                 'routes': [vars(route) for route in routes_for(workspace)]}
 

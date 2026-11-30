@@ -8,6 +8,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -18,6 +20,24 @@ SALT = b'enterprise-lab-v1'
 def derive(secret, label, size=32):
     return HKDF(algorithm=hashes.SHA256(), length=size, salt=SALT,
                 info=label.encode('ascii')).derive(secret)
+
+
+def key_agreement(client_public, context):
+    """Ephemeral ECDH P-256: return the server public key and the shared session secret.
+
+    Both public keys and the context are bound into the HKDF info, so the browser
+    derives the same secret only if it saw the same exchange. The secret itself never
+    crosses the network, not even inside TLS.
+    """
+    if len(client_public) != 65 or client_public[0] != 4:
+        raise ValueError('Expected an uncompressed P-256 public key')
+    peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), client_public)
+    private = ec.generate_private_key(ec.SECP256R1())
+    server_public = private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    shared = private.exchange(ec.ECDH(), peer)
+    info = b'session:' + context.encode('ascii') + client_public + server_public
+    secret = HKDF(algorithm=hashes.SHA256(), length=32, salt=SALT, info=info).derive(shared)
+    return server_public, secret
 
 
 def encode(value):

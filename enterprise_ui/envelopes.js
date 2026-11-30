@@ -10,13 +10,35 @@ function toBase64(bytes) {
   return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
 }
 
-export async function importSecret(value) {
-  const bytes = fromBase64(value);
-  try {
-    return await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
-  } finally {
-    bytes.fill(0);
-  }
+// Ephemeral ECDH P-256. The private key is non-extractable and the session secret
+// is derived on both sides, so it never travels over the network.
+export async function startKeyExchange() {
+  const curve = {name: 'ECDH', namedCurve: 'P-256'};
+  const pair = await crypto.subtle.generateKey(curve, false, ['deriveBits']);
+  const clientKey = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  return {
+    publicKey: toBase64(clientKey),
+    async finish(serverValue, workspace) {
+      const serverKey = fromBase64(serverValue);
+      const peer = await crypto.subtle.importKey('raw', serverKey, curve, false, []);
+      const shared = new Uint8Array(await crypto.subtle.deriveBits(
+        {name: 'ECDH', public: peer}, pair.privateKey, 256));
+      const context = encoder.encode(`session:${workspace}`);
+      const info = new Uint8Array(context.length + clientKey.length + serverKey.length);
+      info.set(context);
+      info.set(clientKey, context.length);
+      info.set(serverKey, context.length + clientKey.length);
+      const material = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+      shared.fill(0);
+      const secret = new Uint8Array(await crypto.subtle.deriveBits(
+        {name: 'HKDF', hash: 'SHA-256', salt, info}, material, 256));
+      try {
+        return await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+      } finally {
+        secret.fill(0);
+      }
+    },
+  };
 }
 
 async function routeCipher(secret, route, direction, iv) {

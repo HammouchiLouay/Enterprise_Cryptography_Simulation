@@ -12,7 +12,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from Enterprise_App import Enterprise, EnterpriseServer
-from Enterprise_Store import KEY_BYTES, unseal, seal
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from Enterprise_Store import KEY_BYTES, SALT, unseal, seal
 from Generate_TLS_Cert import create_certificate
 from HTTPS_Chat import tls_client_context, tls_server_context
 
@@ -54,7 +59,18 @@ class EnterpriseIntegrationTests(unittest.TestCase):
             return value
 
     def sign_in(self, workspace):
-        return self.request('/api/session', {'workspace': workspace, 'code': self.app.codes[workspace]})
+        # Act as the browser: send an ECDH share and derive the session secret locally.
+        private = ec.generate_private_key(ec.SECP256R1())
+        client = private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        session = self.request('/api/session', {'workspace': workspace, 'code': self.app.codes[workspace],
+                                                'client_key': base64.b64encode(client).decode()})
+        self.assertNotIn('key', session)
+        server = base64.b64decode(session['server_key'])
+        shared = private.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), server))
+        info = b'session:' + workspace.encode() + client + server
+        secret = HKDF(algorithm=hashes.SHA256(), length=32, salt=SALT, info=info).derive(shared)
+        return {**session, 'key': base64.b64encode(secret).decode()}
 
     def channel(self, session, scope, level, data=None, status=200):
         key = base64.b64decode(session['key'])
@@ -106,6 +122,19 @@ class EnterpriseIntegrationTests(unittest.TestCase):
         self.channel(sales, 'chat:hr:it', 2, status=404)
         self.channel(partner, 'chat:it', 1, status=404)
         self.channel(hr, 'chat:it:partner', 3, status=404)
+
+    def test_key_exchange_rejects_bad_shares_and_never_sends_the_secret(self):
+        code = self.app.codes['it']
+        self.request('/api/session', {'workspace': 'it', 'code': code}, status=400)
+        bad_point = base64.b64encode(b'\x04' + bytes(64)).decode()
+        self.request('/api/session', {'workspace': 'it', 'code': code, 'client_key': bad_point}, status=400)
+        session = self.sign_in('it')
+        token = session['token']
+        secret = self.app.sessions[token].secret
+        self.assertEqual(base64.b64decode(session['key']), secret)
+        self.assertNotIn(base64.b64encode(secret).decode(), json.dumps({k: v for k, v in session.items() if k != 'key'}))
+        other = self.sign_in('it')
+        self.assertNotEqual(self.app.sessions[other['token']].secret, secret)
 
     def test_workspace_credentials_and_logout(self):
         self.request('/api/session', {'workspace': 'hr', 'code': self.app.codes['it']}, status=401)
