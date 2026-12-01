@@ -200,12 +200,16 @@ class EnterpriseIntegrationTests(unittest.TestCase):
                 self.assertEqual(route['level'], level)
                 text = f'Tier {level} check {uuid4()}'
                 if level == 3:
-                    with self.assertRaises(client_lib.HubError):
+                    with self.assertRaises(client_lib.HubError):  # Partner device not verified yet.
+                        it.send(route, text, confirmed=True)
+                    it.device.verify(partner.device.id)
+                    with self.assertRaises(client_lib.HubError):  # No egress confirmation.
                         it.send(route, text)
                 sent = it.send(route, text, confirmed=True)
                 self.assertEqual(sent['author'], PEOPLE['it'])
                 # The message key size follows the level; the RSA-wrapped key decrypts to it.
-                raw = it.device.enc.decrypt(base64.b64decode(sent['e2e']['keys'][it.device.id]), e2e.OAEP)
+                private = it.device.l3_private(sent['e2e']['epochs'][it.device.id]) if level == 3 else it.device.enc
+                raw = private.decrypt(base64.b64decode(sent['e2e']['keys'][it.device.id]), e2e.OAEP)
                 self.assertEqual(len(raw), KEY_BYTES[level])
                 received = [m for m in receiver.read(self.route(receiver, scope)) if m['id'] == sent['id']]
                 self.assertEqual([(m['message'], m['security']) for m in received], [(text, 'e2e')])
@@ -255,6 +259,80 @@ class EnterpriseIntegrationTests(unittest.TestCase):
         self.assertEqual((mine['security'], mine['message']), ('e2e', text))
         # Seeded history from before E2E is labelled as such.
         self.assertIn('legacy', {m['security'] for m in late.read(route)})
+
+    def test_level_three_adds_forward_secrecy_verification_step_up_padding_and_expiry(self):
+        from datetime import datetime, timedelta, timezone
+        import Enterprise_App
+        it, partner = self.client('it'), self.client('partner')
+        route, partner_route = self.route(it, 'chat:it:partner'), self.route(partner, 'chat:it:partner')
+        hub_route = next(r for r in Enterprise_App.routes_for('it') if r.scope == 'chat:it:partner')
+        it.device.verify(partner.device.id)
+        sent = it.send(route, 'Pallet manifest 7', confirmed=True)
+        box = sent['e2e']
+        # Wrapped only with short-lived keys, and padded so the length says little.
+        self.assertEqual(set(box['keys']), {it.device.id, partner.device.id})
+        self.assertEqual((len(base64.b64decode(box['ct'])) - 16) % e2e.L3_PAD, 0)
+        received = next(m for m in partner.read(partner_route) if m['id'] == sent['id'])
+        self.assertEqual((received['security'], received['message']), ('e2e', 'Pallet manifest 7'))
+        self.assertFalse(received['verified_sender'])  # The partner has not compared codes yet.
+        partner.device.verify(it.device.id)
+        self.assertTrue(next(m for m in partner.read(partner_route) if m['id'] == sent['id'])['verified_sender'])
+
+        # The hub refuses unpadded messages, long-term key wraps and history re-sharing on Level 3.
+        directory = it.l3_recipients(it.directory(route))
+        item = str(uuid4())
+        original = e2e.padded_plaintext
+        try:
+            e2e.padded_plaintext = lambda text, level: json.dumps({'message': text}).encode()
+            unpadded = client_lib.seal_e2e(it.device, route['scope'], 3, item, PEOPLE['it'], 'x', directory)
+        finally:
+            e2e.padded_plaintext = original
+        sealed = client_lib.seal_e2e(it.device, route['scope'], 3, item, PEOPLE['it'], 'x', directory)
+        for broken in (unpadded, {**sealed, 'epochs': {k: '0' * 32 for k in sealed['epochs']}},
+                       {key: value for key, value in sealed.items() if key != 'epochs'}):
+            with self.assertRaises(client_lib.HubError) as caught:
+                it._post(route, {'id': item, 'e2e': broken, 'confirmed': True})
+            self.assertEqual(caught.exception.status, 422)
+        with self.assertRaises(client_lib.HubError):
+            partner._post(partner_route, {'share': {sent['id']: {it.device.id: box['keys'][partner.device.id]}}})
+        # A short-lived key must be signed by the device it claims; IT cannot register one for itself
+        # with another device's identifier, nor sign one with the wrong key.
+        forged = it.device.rotate_l3(force=True)
+        it.json('POST', '/api/e2e/l3key', forged, token=it.session['token'])
+        with self.assertRaises(client_lib.HubError):
+            it.json('POST', '/api/e2e/l3key', {**forged, 'device': partner.device.id}, token=it.session['token'])
+        with self.assertRaises(client_lib.HubError):
+            it.json('POST', '/api/e2e/l3key', {**forged, 'expires': (datetime.now(timezone.utc)
+                     + timedelta(days=3)).isoformat()}, token=it.session['token'])
+
+        # Forward secrecy: once the partner device replaces its short-lived key, the old message is
+        # unreadable even on that device, while new messages use the new key.
+        partner.json('POST', '/api/e2e/l3key', partner.device.rotate_l3(force=True), token=partner.session['token'])
+        old = next(m for m in partner.read(partner_route) if m['id'] == sent['id'])
+        self.assertEqual((old['security'], old['message']), ('retired', None))
+        fresh = it.send(route, 'Pallet manifest 8', confirmed=True)
+        self.assertEqual(next(m for m in partner.read(partner_route) if m['id'] == fresh['id'])['message'],
+                         'Pallet manifest 8')
+
+        # Step-up: a Meridian sender whose password check is older than 10 minutes must re-enter it.
+        session = self.app.sessions[it.session['token']]
+        self.app.fresh[session] = 0.0
+        with self.assertRaises(client_lib.HubError) as caught:
+            it.send(route, 'Needs a fresh password', confirmed=True)
+        self.assertEqual(caught.exception.status, 428)
+        with self.assertRaises(client_lib.HubError):
+            it.step_up('wrong-password')
+        it.step_up(self.passwords[PEOPLE['it']])
+        it.send(route, 'Needs a fresh password', confirmed=True)
+
+        # Retention: end-to-end Level 3 messages older than 7 days are deleted by the hub.
+        stale = str(uuid4())
+        row = next(r for r in self.app.store.read(hub_route.scope, 3) if r['id'] == fresh['id'])
+        created = (datetime.now(timezone.utc) - timedelta(days=e2e.L3_RETENTION_DAYS, hours=1)).isoformat()
+        self.app.store.change(hub_route.scope, 3, stale, lambda previous: {**row, 'id': stale, 'created': created})
+        self.assertNotIn(stale, [r['id'] for r in self.app.read(hub_route)])
+        self.assertNotIn(stale, [r['id'] for r in self.app.store.read(hub_route.scope, 3)])
+        self.assertIn('legacy', {m['security'] for m in partner.read(partner_route)})  # Seeds stay.
 
     def test_key_exchange_rejects_bad_shares_and_never_sends_the_secret(self):
         sso = self.password_login(PEOPLE['it'])

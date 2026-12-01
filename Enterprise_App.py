@@ -41,6 +41,7 @@ WORK = {
 }
 SESSION_SECONDS = 8 * 60 * 60
 MAX_SESSIONS = 256
+STEP_UP_SECONDS = 10 * 60  # Level 3 sends need a password check this recent
 MAX_BODY = 32_768
 SSO_COOKIE = '__Host-sso'
 SAML_COOKIE = '__Host-saml-request'
@@ -138,6 +139,7 @@ class Enterprise:
         self.partner_password = lambda worker: lab_password(partner_secret, f'password:{worker.email}')
         self.sp = ServiceProvider(self.idp.certificate)
         self.sessions = {}
+        self.fresh = {}  # session -> time of the last password check, for Level 3 step-up
         self.lock = threading.Lock()
         seed(self.store, routes_for)
 
@@ -190,9 +192,11 @@ class Enterprise:
         with self.lock:
             self.sessions = {key: value for key, value in self.sessions.items()
                              if value.expires > now}
+            self.fresh = {key: value for key, value in self.fresh.items() if key in self.sessions.values()}
             if len(self.sessions) >= MAX_SESSIONS:
                 raise RequestError(503, 'The lab has reached its active session limit.')
             self.sessions[token] = session
+            self.fresh[session] = sso.authenticated
         categories, statuses = WORK.get(worker.workspace, ([], []))
         return {'token': token, 'server_key': base64.b64encode(server_key).decode('ascii'),
                 'workspace': worker.workspace, 'user': worker.profile(), 'method': sso.method,
@@ -217,7 +221,28 @@ class Enterprise:
         if route.peer is None:
             rows = self.store.read(route.scope, route.level)
             return sorted(rows, key=lambda row: row.get('updated') or row.get('created', ''), reverse=True)
-        return sorted(self.store.read(route.scope, route.level, limit=60), key=lambda row: row['created'])
+        rows = self.store.read(route.scope, route.level, limit=60)
+        if route.level == 3:
+            # Retention: end-to-end partner messages are deleted after L3_RETENTION_DAYS.
+            old = [row['id'] for row in rows if e2e.expired(row)]
+            self.store.delete(route.scope, old)
+            rows = [row for row in rows if row['id'] not in old]
+        return sorted(rows, key=lambda row: row['created'])
+
+    def step_up(self, session, payload):
+        """Check the password again before a Level 3 send (partner staff re-authenticate at their IdP)."""
+        password = payload.get('password') if isinstance(payload, dict) else None
+        if session.workspace == 'partner' or not isinstance(password, str) or len(password) > 128:
+            raise RequestError(400, 'Enter your Meridian password.')
+        try:
+            worker = self.sso.check_password(session.email, password.strip().lower())
+        except PermissionError as exc:
+            raise RequestError(429, str(exc)) from exc
+        if worker is None:
+            raise RequestError(401, 'The password is incorrect.')
+        with self.lock:
+            self.fresh[session] = time.monotonic()
+        return {'ok': True, 'valid_for': STEP_UP_SECONDS}
 
     # ---------- End-to-end encryption: device directory ----------
 
@@ -240,6 +265,19 @@ class Enterprise:
             return previous
         return self.store.change('e2e:devices', 2, identifier, register)
 
+    def register_l3_key(self, session, payload):
+        """Store a device's new short-lived Level 3 key (signed by the device), replacing the old one."""
+        identifier = payload.get('device') if isinstance(payload, dict) else None
+        device = next((d for d in self.devices() if d['id'] == identifier and d['email'] == session.email), None)
+        if device is None:
+            raise RequestError(404, 'Register this device first.')
+        try:
+            key = e2e.check_l3_key(payload, device)
+        except ValueError as exc:
+            raise RequestError(422, str(exc)) from exc
+        self.store.change('e2e:devices', 2, identifier, lambda previous: {**previous, 'l3': key})
+        return key
+
     def channel_devices(self, route):
         members = set(route.scope.split(':')[1:])
         return {device['id']: device for device in self.devices() if device['workspace'] in members}
@@ -251,9 +289,17 @@ class Enterprise:
             return self.write_work(session, route, payload)
         devices = self.channel_devices(route)
         if 'share' in payload:
+            if route.level == 3:
+                raise RequestError(422, 'Level 3 history is never re-shared: that would undo forward secrecy.')
             return self.share_keys(route, payload['share'], devices)
-        if route.level == 3 and session.workspace != 'partner' and payload.get('confirmed') is not True:
-            raise RequestError(422, 'Confirm delivery to the external partner.')
+        if route.level == 3 and session.workspace != 'partner':
+            if payload.get('confirmed') is not True:
+                raise RequestError(422, 'Confirm delivery to the external partner.')
+            with self.lock:
+                last = self.fresh.get(session, 0.0)
+            if time.monotonic() - last > STEP_UP_SECONDS:
+                raise RequestError(428, 'For Level 3, enter your password again '
+                                        f'(your last check was over {STEP_UP_SECONDS // 60} minutes ago).')
         item = request_id(payload.get('id'))
         mine = {key: device for key, device in devices.items() if device['email'] == session.email}
         try:
@@ -547,11 +593,19 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
             device = app.register_device(session, payload)
             self.send_json(200, {'id': device['id']})
             return
+        if post and path == '/api/e2e/l3key':
+            key = app.register_l3_key(session, payload)
+            self.send_json(200, {'id': key['id']})
+            return
+        if post and path == '/api/e2e/step-up':
+            self.send_json(200, app.step_up(session, payload))
+            return
         scope = path.removeprefix('/api/e2e/devices/')
         route = next((r for r in routes_for(session.workspace) if r.scope == scope and r.peer), None)
         if post or route is None:
             raise RequestError(404, 'Route not available in this workspace.')
-        devices = [{key: device[key] for key in ('id', 'email', 'enc', 'sig', 'created')}
+        devices = [{**{key: device[key] for key in ('id', 'email', 'workspace', 'enc', 'sig', 'created')},
+                    **({'l3': e2e.current_l3(device)} if route.level == 3 and e2e.current_l3(device) else {})}
                    for device in app.channel_devices(route).values()]
         self.send_json(200, {'devices': sorted(devices, key=lambda d: (d['email'], d['created']))})
 

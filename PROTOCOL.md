@@ -110,11 +110,35 @@ The hub checks the format, that `device` belongs to the signed-in author, that e
 
 **History for new devices.** A device that joins later cannot read older messages. Any member device that can read a message wraps its key for the missing devices and posts `{"share": {message id: {device id: wrapped key}}}` to the chat route. The hub adds only keys for channel devices that do not have one yet; it never replaces a key, and the signed ciphertext cannot change, so a bad share can only produce a key that fails to open the message.
 
+### Level 3: the partner boundary
+
+Messages to and from Corvane Logistics are the most sensitive, so Level 3 adds five protections on top of the format above. All of them use the same RSA and AES primitives.
+
+| Protection | How | Enforced by |
+| --- | --- | --- |
+| Forward secrecy | Message keys are wrapped only with a **short-lived RSA-OAEP-3072 key** per device, signed by the device's long-term RSA-PSS key and replaced every 24 hours. The old private key is deleted, so a later theft of the device cannot open older Level 3 messages. | Devices; the hub refuses keys not wrapped for each device's current short-lived key |
+| Verified recipients | A message is sealed only for devices whose safety code a person marked as verified on the sending device. A device the sender has not verified receives nothing. Receivers see "Unverified sender" until they verify the sender's device too. | Devices (the hub is the party this protects against) |
+| Step-up sign-in | A Meridian sender whose last password check is older than 10 minutes gets `428` and must call `POST /api/e2e/step-up` with `{"password"}` first. Partner staff are authenticated by their own IdP. | Hub |
+| Hidden length | The plaintext is `{"message": text, "pad": spaces}` padded to a multiple of 256 bytes. | Hub checks `(len(ct) - 16) mod 256 = 0` |
+| Retention | End-to-end Level 3 messages are deleted from the hub 7 days after they were sent. Seeded pre-E2E history is not affected. | Hub |
+
+A short-lived key is registered with `POST /api/e2e/l3key`:
+
+```
+key id  = hex(SHA-256(SPKI))[:32]
+body    = {"device", "enc": base64 SPKI, "created", "expires", "sig"}      (expires - created ≤ 24 h, ISO 8601 with offset)
+sig     = RSA-PSS(device sig key, "meridian-e2e-l3key:v1|" device "|" key id "|" created "|" expires)
+```
+
+The Level 3 directory entry carries it as `"l3"`. Senders check its signature against the device's `sig` key (which the safety code commits to) before using it. A Level 3 `e2e` object adds `"epochs": {device id: short-lived key id}` for every wrapped key. Level 3 history is never re-shared with new devices (`share` is refused), because that would undo forward secrecy. A message wrapped for a key the device has already deleted shows as "Key retired".
+
 ## 7. Trust model and limits
 
 - Chat is end-to-end encrypted, but the hub runs the public-key directory. A malicious hub could add a device of its own or substitute a key. Workers detect that by comparing safety codes ("Verify safety codes" in each channel).
 - RSA-3072 gives about 128-bit security, matching AES-128 on level 1; AES-256 on levels 2 and 3 is stronger than the key wrap.
-- There is no forward secrecy for chat: whoever steals a device's private key can read the messages wrapped for it. Removing a lost device is not implemented in the lab.
+- Levels 1 and 2 have no forward secrecy: whoever steals a device's private key can read the messages wrapped for it. Level 3 limits that to the current short-lived key, at most 24 hours of partner traffic. Removing a lost device is not implemented in the lab.
+- Verification is recorded per device, in that device's own storage. A worker with two devices verifies on each.
+- The hub could still drop or delay Level 3 messages; it cannot read, change or forge them. Signed delivery receipts and a hash chain would make that visible, but are not implemented.
 - Metadata (who wrote to which channel, and when) stays visible to the hub.
 - The web app is served by the hub. A hub that changed `e2e.js` could steal keys, which is a limit of every web-based E2E design; the Pi client does not have it.
 - The certificate pin protects native clients against a different certificate, even one signed by a trusted CA.

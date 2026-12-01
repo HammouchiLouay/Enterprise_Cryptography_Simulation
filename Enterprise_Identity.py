@@ -105,6 +105,7 @@ class SsoSession:
     worker: Worker
     method: str
     expires: float
+    authenticated: float = 0.0
 
 
 class SingleSignOn:
@@ -147,7 +148,7 @@ class SingleSignOn:
             self.sessions = {key: value for key, value in self.sessions.items() if value.expires > now}
             if len(self.sessions) >= MAX_SSO_SESSIONS:
                 raise OverflowError('Too many single sign-on sessions')
-            self.sessions[token] = SsoSession(worker, method, now + SSO_SECONDS)
+            self.sessions[token] = SsoSession(worker, method, now + SSO_SECONDS, now)
         return token
 
     def lookup(self, token):

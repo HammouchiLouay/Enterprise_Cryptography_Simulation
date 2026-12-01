@@ -8,7 +8,8 @@ the same encrypted channels as the workspace app on PC, Pi and Android.
   python3 Pi_Client.py --hub 192.168.1.20 --pin <hub key pin> --email ...
   python3 Pi_Client.py --partner --email lea.fischer@corvane-logistics.example
 
-Commands inside the chat: /channels, /join <number>, /who, /quit. Anything else is sent.
+Commands inside the chat: /channels, /join <number>, /who, /codes, /verify <code>, /quit.
+Anything else is sent. Level 3 (partner) messages go only to devices verified with /verify.
 """
 import argparse
 import getpass
@@ -53,9 +54,14 @@ class Chat:
             when = datetime.fromisoformat(message['created']).astimezone().strftime('%d %b %H:%M')
             marker = '>' if message.get('author') == self.client.session['user']['email'] else ' '
             security = message.get('security')
-            text = {'locked': '[sent before this device joined; waiting for a member device to share the key]',
+            locked = ('[not sent to this device: the sender has not verified it]' if self.route['level'] == 3
+                      else '[sent before this device joined; waiting for a member device to share the key]')
+            text = {'locked': locked,
+                    'retired': '[unreadable: its short-lived Level 3 key was deleted (forward secrecy)]',
                     'invalid': '[REJECTED: signature or encryption check failed]'}.get(security, message.get('message'))
             badge = {'e2e': '', 'legacy': ' (hub-encrypted, before E2E)'}.get(security, '')
+            if security == 'e2e' and not message.get('verified_sender', True) and self.route['level'] == 3:
+                badge = ' (sender device NOT verified: compare safety codes)'
             self.out(f'{marker} [{when}] {self.author(message)}: {text}{badge}')
         if announce:
             self.out('')
@@ -84,6 +90,23 @@ class Chat:
             current = '*' if route['scope'] == self.route['scope'] else ' '
             self.out(f' {current}{number}. {channel_name(self.client, route):<20} {LEVEL_NAMES[route["level"]]}')
 
+    def codes(self):
+        """Safety codes of every device in the channel, so two people can compare them."""
+        for device in self.client.directory(self.route).values():
+            person = self.client.person(device['email'])
+            mark = 'this device' if device['id'] == self.client.device.id else \
+                'verified' if device['id'] in self.client.device.verified else 'not verified'
+            self.out(f'  {e2e.safety_code(device["id"])}  {person["name"] if person else device["email"]:<20} ({mark})')
+
+    def verify(self, code):
+        wanted = code.replace(' ', '').lower()
+        matches = [d for d in self.client.directory(self.route) if wanted and d.startswith(wanted) and len(wanted) >= 8]
+        if len(matches) != 1:
+            self.out('Type at least the first 8 characters of one safety code from /codes.')
+            return
+        self.client.device.verify(matches[0])
+        self.out(f'Verified {e2e.safety_code(matches[0])}. Level 3 messages will now include this device.')
+
     def send(self, text, ask=input):
         route = self.route
         confirmed = False
@@ -92,7 +115,14 @@ class Chat:
             if not confirmed:
                 self.out('Not sent.')
                 return
-        sent = self.client.send(route, text, confirmed)
+        try:
+            sent = self.client.send(route, text, confirmed)
+        except HubError as exc:
+            if exc.status != 428:
+                raise
+            # Step-up: Level 3 needs a password check from the last few minutes.
+            self.client.step_up(getpass.getpass(f'{exc} Password: '))
+            sent = self.client.send(route, text, confirmed)
         with self.lock:
             if route is self.route:
                 self.show([sent])
@@ -143,7 +173,7 @@ def main():
     chat.channels()
     chat.join(chat.route)
     threading.Thread(target=chat.poll, daemon=True).start()
-    print('Type a message and press Enter. Commands: /channels /join <n> /who /quit')
+    print('Type a message and press Enter. Commands: /channels /join <n> /who /codes /verify <code> /quit')
     try:
         while not chat.stop.is_set():
             line = input().strip()
@@ -163,6 +193,10 @@ def main():
                 for person in client.session['people']:
                     if person['workspace'] in peers:
                         print(f'  {person["initials"]:<3} {person["name"]:<20} {person["title"]}')
+            elif line == '/codes':
+                chat.codes()
+            elif line.startswith('/verify'):
+                chat.verify(line.removeprefix('/verify'))
             elif line.startswith('/'):
                 print('Unknown command.')
             else:

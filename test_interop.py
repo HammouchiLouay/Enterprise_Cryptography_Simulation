@@ -109,6 +109,9 @@ class LiveInteropTests(unittest.TestCase):
     def test_pi_clients_chat_on_every_level(self):
         it, hr, partner = self.pi('it'), self.pi('hr'), self.pi('partner')
         self.assertEqual(partner.session['method'], 'saml')
+        # Level 3 goes only to devices whose safety code was compared.
+        it.device.verify(partner.device.id)
+        partner.device.verify(it.device.id)
         cases = [(it, it, 'chat:it', 1), (it, hr, 'chat:hr:it', 2), (it, partner, 'chat:it:partner', 3),
                  (partner, it, 'chat:it:partner', 3)]
         for sender, reader, scope, level in cases:
@@ -129,11 +132,18 @@ class LiveInteropTests(unittest.TestCase):
     def test_pi_terminal_chat_shows_names_and_confirms_level_three(self):
         lines = []
         chat = Chat(self.pi('sales'), out=lines.append)
+        partner = self.pi('partner')
         chat.join(self.route(chat.client, 'chat:partner:sales'))
         self.assertIn('Level 3', '\n'.join(lines))
         self.assertTrue(any('Ingrid Halvorsen' in line for line in lines))  # Seeded history.
         chat.send('Declined on purpose', ask=lambda prompt: 'n')
         self.assertEqual(lines[-1], 'Not sent.')
+        with self.assertRaises(client_lib.HubError):  # No verified partner device yet.
+            chat.send('Too early', ask=lambda prompt: 'y')
+        chat.codes()
+        self.assertTrue(any('not verified' in line for line in lines))
+        chat.verify(partner.device.id[:12])
+        self.assertIn(partner.device.id, chat.client.device.verified)
         chat.send('Confirmed delivery to Corvane', ask=lambda prompt: 'y')
         self.assertIn('Camille Dubois: Confirmed delivery to Corvane', lines[-1])
 

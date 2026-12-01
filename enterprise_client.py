@@ -14,6 +14,7 @@ import re
 import secrets
 import ssl
 import uuid
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -130,14 +131,86 @@ def pretty_pin(pin):
 
 # ---------- End-to-end encryption (identical in the browser, see enterprise_ui/e2e.js) ----------
 
+def spki_der(private_key):
+    return private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+
+
 class DeviceKeys:
     """This device's RSA-OAEP (receive) and RSA-PSS (sign) key pairs. Private keys never leave it."""
 
-    def __init__(self, enc, sig):
+    def __init__(self, enc, sig, path=None):
         self.enc, self.sig = enc, sig
-        der = lambda key: key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-        self.enc_spki, self.sig_spki = der(enc), der(sig)
+        self.enc_spki, self.sig_spki = spki_der(enc), spki_der(sig)
         self.id = e2e.device_id(self.enc_spki, self.sig_spki)
+        self.path = Path(path) if path else None
+        self.l3_keys = {}      # short-lived Level 3 keys: id -> {'private', 'created', 'expires'}
+        self.verified = set()  # device ids whose safety code a person confirmed on this device
+        self._load_extras()
+
+    # Level 3: short-lived keys (forward secrecy) and verified devices ---------------------
+
+    def _extras_file(self):
+        return self.path.with_suffix('.level3.json') if self.path else None
+
+    def _load_extras(self):
+        file = self._extras_file()
+        if not file or not file.exists():
+            return
+        data = json.loads(file.read_text(encoding='utf-8'))
+        self.verified = set(data.get('verified', []))
+        now = datetime.now(timezone.utc)
+        for kid, entry in data.get('l3', {}).items():
+            if e2e.parse_time(entry['expires']) > now:
+                self.l3_keys[kid] = {**entry, 'private': serialization.load_pem_private_key(
+                    entry['private'].encode('ascii'), None)}
+
+    def _save_extras(self):
+        file = self._extras_file()
+        if not file:
+            return
+        pem = lambda key: key.private_bytes(Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                            serialization.NoEncryption()).decode('ascii')
+        data = {'verified': sorted(self.verified),
+                'l3': {kid: {**entry, 'private': pem(entry['private'])} for kid, entry in self.l3_keys.items()}}
+        temporary = file.with_suffix('.tmp')
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle)
+        os.replace(temporary, file)
+
+    def verify(self, device_id):
+        """Record that a person compared this device's safety code with its owner."""
+        self.verified.add(device_id)
+        self._save_extras()
+
+    def l3_private(self, key_id):
+        entry = self.l3_keys.get(key_id)
+        if entry and e2e.parse_time(entry['expires']) > datetime.now(timezone.utc):
+            return entry['private']
+        return None
+
+    def current_l3(self):
+        now = datetime.now(timezone.utc) + timedelta(minutes=5)
+        return next((kid for kid, entry in self.l3_keys.items() if e2e.parse_time(entry['expires']) > now), None)
+
+    def rotate_l3(self, force=False):
+        """Make a new short-lived Level 3 key when the current one is (nearly) expired.
+
+        Every older private key is forgotten, so a later theft of this device cannot open Level 3
+        messages that were wrapped for those keys. Returns the signed public half to register, or None.
+        """
+        if self.current_l3() and not force:
+            return None
+        private = rsa.generate_private_key(public_exponent=65537, key_size=e2e.RSA_BITS)
+        spki = spki_der(private)
+        kid = e2e.l3_key_id(spki)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        created, expires = now.isoformat(), (now + timedelta(hours=e2e.L3_KEY_HOURS)).isoformat()
+        signature = self.sig.sign(e2e.l3_signed_bytes(self.id, kid, created, expires), e2e.PSS, hashes.SHA256())
+        self.l3_keys = {kid: {'private': private, 'created': created, 'expires': expires}}
+        self._save_extras()
+        return {'device': self.id, 'enc': e2e.b64(spki), 'created': created, 'expires': expires,
+                'sig': e2e.b64(signature)}
 
     @classmethod
     def create(cls):
@@ -152,8 +225,9 @@ class DeviceKeys:
         path = Path(path)
         if path.exists():
             pems = re.findall(rb'-----BEGIN PRIVATE KEY-----.+?-----END PRIVATE KEY-----', path.read_bytes(), re.S)
-            return cls(*(serialization.load_pem_private_key(pem, None) for pem in pems))
+            return cls(*(serialization.load_pem_private_key(pem, None) for pem in pems), path=path)
         device = cls.create()
+        device.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         pem = lambda key: key.private_bytes(Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                             serialization.NoEncryption())
@@ -171,22 +245,33 @@ class DeviceKeys:
 
 
 def seal_e2e(device, scope, level, item, author, text, directory):
-    """Encrypt for every device in `directory` ({id: {'enc': ...}}) and sign as this device."""
+    """Encrypt for every device in `directory` ({id: {'enc': ...}}) and sign as this device.
+
+    On Level 3 each key is wrapped with the device's short-lived key ('l3' in the directory entry,
+    already checked by the caller) and the plaintext is padded.
+    """
     raw = secrets.token_bytes(e2e.AES_BYTES[level])
     iv = secrets.token_bytes(12)
-    plaintext = json.dumps({'message': text}, ensure_ascii=False).encode('utf-8')
-    ct = AESGCM(raw).encrypt(iv, plaintext, e2e.aad(scope, level, item, author, device.id))
+    ct = AESGCM(raw).encrypt(iv, e2e.padded_plaintext(text, level), e2e.aad(scope, level, item, author, device.id))
     iv64, ct64 = e2e.b64(iv), e2e.b64(ct)
-    keys = {identifier: device.wrap(raw, entry['enc']) for identifier, entry in directory.items()}
-    keys[device.id] = device.wrap(raw, e2e.b64(device.enc_spki))
+    sealed = {'v': e2e.VERSION, 'level': level, 'device': device.id, 'iv': iv64, 'ct': ct64}
+    if level == 3:
+        own = device.current_l3()
+        targets = {identifier: entry['l3'] for identifier, entry in directory.items() if identifier != device.id}
+        sealed['keys'] = {identifier: device.wrap(raw, key['enc']) for identifier, key in targets.items()}
+        sealed['keys'][device.id] = e2e.b64(device.l3_keys[own]['private'].public_key().encrypt(raw, e2e.OAEP))
+        sealed['epochs'] = {**{identifier: key['id'] for identifier, key in targets.items()}, device.id: own}
+    else:
+        sealed['keys'] = {identifier: device.wrap(raw, entry['enc']) for identifier, entry in directory.items()}
+        sealed['keys'][device.id] = device.wrap(raw, e2e.b64(device.enc_spki))
     signature = device.sig.sign(e2e.signed_bytes(scope, level, item, author, device.id, iv64, ct64),
                                 e2e.PSS, hashes.SHA256())
-    return {'v': e2e.VERSION, 'level': level, 'device': device.id, 'iv': iv64, 'ct': ct64,
-            'keys': keys, 'sig': e2e.b64(signature)}
+    return {**sealed, 'sig': e2e.b64(signature)}
 
 
 def open_e2e(device, message, scope, directory):
-    """Return (state, text, raw_key). state: 'e2e', 'locked' (no key for this device) or 'invalid'."""
+    """Return (state, text, raw_key). state: 'e2e', 'locked' (no key for this device), 'retired' (Level 3
+    key wrapped for a short-lived key this device has deleted) or 'invalid'."""
     box, author = message['e2e'], message['author']
     sender = directory.get(box['device'])
     if sender is None or sender['email'] != author:
@@ -201,8 +286,13 @@ def open_e2e(device, message, scope, directory):
     wrapped = box['keys'].get(device.id)
     if wrapped is None:
         return 'locked', None, None
+    private = device.enc
+    if box['level'] == 3:
+        private = device.l3_private((box.get('epochs') or {}).get(device.id))
+        if private is None:
+            return 'retired', None, None
     try:
-        raw = device.enc.decrypt(base64.b64decode(wrapped), e2e.OAEP)
+        raw = private.decrypt(base64.b64decode(wrapped), e2e.OAEP)
         if len(raw) != e2e.AES_BYTES[box['level']]:
             raise ValueError('wrong key size for the level')
         plaintext = AESGCM(raw).decrypt(base64.b64decode(box['iv']), base64.b64decode(box['ct']),
@@ -318,7 +408,25 @@ class HubClient:
         self.secret = session_secret(shared, session['workspace'], client_public, server_public)
         self.session = session
         self.json('POST', '/api/e2e/devices', self.device.registration(), token=session['token'])
+        if any(route['level'] == 3 for route in session['routes']):
+            self.ensure_l3()
         return session
+
+    def ensure_l3(self):
+        """Replace this device's short-lived Level 3 key once it is close to expiring."""
+        payload = self.device.rotate_l3()
+        if payload:
+            self.json('POST', '/api/e2e/l3key', payload, token=self.session['token'])
+
+    def step_up(self, password):
+        """Level 3 sends need a recent password check; this renews it for STEP_UP minutes."""
+        return self.json('POST', '/api/e2e/step-up', {'password': password}, token=self.session['token'])
+
+    def l3_recipients(self, directory):
+        """Devices a Level 3 message may go to: verified here and holding a valid signed short-lived key."""
+        return {identifier: entry for identifier, entry in directory.items()
+                if identifier != self.device.id and identifier in self.device.verified and entry.get('l3')
+                and e2e.l3_key_problem(entry['l3'], entry['sig']) is None}
 
     def logout(self):
         if self.session:
@@ -364,7 +472,8 @@ class HubClient:
                 row['security'] = 'legacy'
                 continue
             row['security'], row['message'], raw = open_e2e(self.device, row, route['scope'], directory)
-            if raw is not None:
+            row['verified_sender'] = row['e2e']['device'] in self.device.verified | {self.device.id}
+            if raw is not None and route['level'] != 3:
                 missing = {i: self.device.wrap(raw, d['enc']) for i, d in directory.items()
                            if i not in row['e2e']['keys']}
                 if missing and len(shares) < 60:
@@ -375,7 +484,14 @@ class HubClient:
 
     def send(self, route, message, confirmed=False):
         item = str(uuid.uuid4())
+        directory = self.directory(route)
+        if route['level'] == 3:
+            self.ensure_l3()
+            directory = self.l3_recipients(directory)
+            if not any(entry['workspace'] == route['peer'] for entry in directory.values()):
+                raise HubError(0, 'Level 3 messages go only to verified devices. Compare a safety code with '
+                                  'someone on the other side and verify their device first.')
         sealed = seal_e2e(self.device, route['scope'], route['level'], item, self.session['user']['email'],
-                          message, self.directory(route))
+                          message, directory)
         sent = self._post(route, {'id': item, 'e2e': sealed, 'confirmed': confirmed})
         return {**sent, 'message': message, 'security': 'e2e'}

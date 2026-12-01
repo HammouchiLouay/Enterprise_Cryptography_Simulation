@@ -68,13 +68,15 @@ The UI uses short enter, stagger, dialog and message animations. They are disabl
 | --- | --- | --- | --- |
 | 1 | Department records and same-department chat | AES-128-GCM | End-to-end: AES-128-GCM per message, key wrapped with RSA-OAEP-3072, signed with RSA-PSS-3072 |
 | 2 | Chat between two departments | AES-256-GCM | End-to-end: AES-256-GCM per message, RSA-3072 key wrap and signature |
-| 3 | Chat across the simulated enterprise boundary | AES-256-GCM with independent channel keys and explicit outbound confirmation | End-to-end: AES-256-GCM per message, RSA-3072 key wrap and signature |
+| 3 | Chat across the simulated enterprise boundary | AES-256-GCM with independent channel keys and explicit outbound confirmation | End-to-end: AES-256-GCM per message, wrapped with 24-hour RSA-3072 keys (forward secrecy), only for verified devices, padded, deleted after 7 days, password re-check every 10 minutes |
 
 The server assigns the level from the authenticated workspace and destination. A department can read its own records and the chat channels it participates in. All browser traffic uses TLS 1.3. Business payloads also use route-bound authenticated encryption in both directions. The key for that layer comes from an ephemeral ECDH P-256 exchange at sign-in: the browser and gateway each derive the same session secret with HKDF over both public keys, so the secret never crosses the network, even inside TLS. Someone who can read decrypted TLS traffic, such as an HTTPS-inspecting proxy, still cannot open the payloads. The gateway's ECDH key is authenticated only by the TLS certificate, so an active attacker who can impersonate the gateway's certificate could still substitute it. The TLS cipher is negotiated separately from the application tier.
 
 SQLite stores ciphertext for record fields, message bodies, sender and recipient names, statuses, and timestamps. It also stores opaque bucket IDs, random item IDs, and row order. The default database is `enterprise-data/lab.sqlite3`. The separate master key is generated in `enterprise-secrets/master.key`. Use `--database` and `--master-key` to place them on separate storage if needed. Back up the master key separately and restrict access to it. Restoring the database requires its original master key.
 
-**End-to-end chat.** Each device creates its own RSA key pairs and never sends the private keys anywhere. Every chat message gets a fresh AES-GCM key that only the devices of the channel's members can unwrap, and is signed by the sending device. The hub stores and relays the sealed messages but cannot read them. A device that joins later receives older message keys from another member's device. Each channel has a "Verify safety codes" list: if two workers see the same code for a device, nobody has swapped its keys. Messages created before end-to-end encryption are labelled "Hub-encrypted, before E2E". The format and its limits are in [PROTOCOL.md](PROTOCOL.md), sections 6 and 7.
+**End-to-end chat.** Each device creates its own RSA key pairs and never sends the private keys anywhere. Every chat message gets a fresh AES-GCM key that only the devices of the channel's members can unwrap, and is signed by the sending device. The hub stores and relays the sealed messages but cannot read them. A device that joins later receives older message keys from another member's device. Each channel has a "Verify safety codes" list: if two workers see the same code for a device, nobody has swapped its keys. Messages created before end-to-end encryption are labelled "Hub-encrypted, before E2E".
+
+**Level 3 in the demo.** Open the Corvane Logistics channel as an IT worker and try to send: the app refuses until you mark a partner device as verified in "Verify safety codes" (read the code aloud with the partner first). The partner then sees "Unverified sender" until they verify you back. On the Pi client the same steps are `/codes` and `/verify <first 8 characters>`. The format and its limits are in [PROTOCOL.md](PROTOCOL.md), sections 6 and 7.
 
 The gateway is trusted to decrypt and route work records, and it runs the device-key directory. The partner workspace models an external identity on the same gateway. Delivery stays inside the simulator. The lab authenticates individual workers, but authorisation is per workspace: every worker in a department has the same access. It does not implement roles, physical network segments, or end-to-end encryption for work records. The tier choices are configured policy. Their performance impact has yet to be measured.
 
@@ -129,7 +131,7 @@ Presets publish every lab password to anyone who can reach the hub. Use them onl
 | Chat between two Meridian departments | 2 | AES-256-GCM |
 | Chat with Corvane Logistics | 3 | AES-256-GCM. Meridian senders must confirm. |
 
-Chat messages are end-to-end encrypted on every device with that AES key size, the key wrapped with RSA-OAEP-3072 and the message signed with RSA-PSS-3072. All of this runs inside TLS 1.3, with a fresh session key from ephemeral ECDH P-256 at every sign-in.
+Chat messages are end-to-end encrypted on every device with that AES key size, the key wrapped with RSA-OAEP-3072 and the message signed with RSA-PSS-3072. Level 3 also uses 24-hour keys, verified recipients, padding, 7-day retention and a password re-check. All of this runs inside TLS 1.3, with a fresh session key from ephemeral ECDH P-256 at every sign-in.
 
 ### Headless Pi
 
@@ -150,4 +152,4 @@ python -m unittest -v test_enterprise test_interop
 
 `test_interop.py` checks that the Python client reproduces `interop/vectors.json`, that the hub's own store opens what the client seals, and that Pi clients sign in to a live TLS 1.3 hub through SSO and SAML and exchange messages on Levels 1, 2 and 3.
 
-`test_enterprise.py` also checks the end-to-end chat: the hub stores only sealed messages, refuses plain, forged, wrong-level or foreign-device messages, and a new device receives older message keys from another member's device.
+`test_enterprise.py` also checks the end-to-end chat: the hub stores only sealed messages, refuses plain, forged, wrong-level or foreign-device messages, and a new device receives older message keys from another member's device. It also checks every Level 3 protection: forward secrecy after a key rotation, verified recipients, step-up, padding and expiry.

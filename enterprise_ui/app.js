@@ -369,6 +369,7 @@ async function openSession() {
       Creating this device's end-to-end keys (RSA-3072, one time only)…</div>`;
   });
   await request('/api/e2e/devices', {data: e2e.registration(active.device), token: active.token});
+  if (active.routes.some(route => route.level === 3)) await registerL3(active);
   active.opened = new Map();
   session = active;
   people = new Map(session.people.map(item => [item.email, item]));
@@ -681,6 +682,24 @@ function renderChat() {
   selectChannel(currentRoute, false);
 }
 
+// Level 3 forward secrecy: a signed RSA key that lives 24 hours; the old private key is deleted.
+async function registerL3(active) {
+  const payload = await e2e.ensureL3(active.device);
+  if (payload) await request('/api/e2e/l3key', {data: payload, token: active.token});
+}
+
+// Level 3 recipients: devices verified on this device whose short-lived key is signed and current.
+async function l3Recipients(route, directory) {
+  const candidates = directory.filter(entry => entry.id !== session.device.id && e2e.isVerified(session.device, entry.id));
+  const checked = await Promise.all(candidates.map(async entry => (await e2e.l3KeyValid(entry)) ? entry : null));
+  const recipients = checked.filter(Boolean);
+  if (!recipients.some(entry => entry.workspace === route.peer)) {
+    throw new ApiError(0, `Level 3 messages go only to verified devices. Compare a safety code with someone at ${
+      workspaceName(route.peer)} and mark their device verified first.`);
+  }
+  return recipients;
+}
+
 async function channelDirectory(route, signal) {
   const {devices} = await request(`/api/e2e/devices/${route.scope}`, {token: session.token, signal});
   return devices;
@@ -705,6 +724,7 @@ async function openMessages(route, messages, directory) {
 // Re-wrap the keys of messages this device can read for member devices that are missing them
 // (a colleague's new phone, a Pi added later). The hub never sees the message keys in clear.
 async function shareMissingKeys(route, opened, directory, attempted, signal) {
+  if (route.level === 3) return 0;  // Level 3 history is never re-shared: that would undo forward secrecy.
   const share = {};
   for (const item of opened) {
     if (item.state !== 'e2e' || Object.keys(share).length >= 60) continue;
@@ -718,16 +738,25 @@ async function shareMissingKeys(route, opened, directory, attempted, signal) {
   return Object.keys(share).length;
 }
 
-function safetyList(directory) {
-  return `<details class="safety-codes"><summary>${icon('lock', 15)} Verify safety codes
-    <span>${directory.length} device${directory.length === 1 ? '' : 's'} in this channel</span></summary>
+function safetyList(directory, route) {
+  const others = directory.filter(device => device.id !== session.device.id);
+  const verified = others.filter(device => e2e.isVerified(session.device, device.id));
+  const strict = route.level === 3;
+  const peerVerified = verified.some(device => device.workspace === route.peer);
+  return `<details class="safety-codes"${strict && !peerVerified ? ' open' : ''}><summary>${icon('lock', 15)} Verify safety codes
+    <span>${directory.length} device${directory.length === 1 ? '' : 's'} in this channel · ${verified.length} of ${others.length} verified</span></summary>
     <p>Compare a code with its owner in person or on a call. If it matches, nobody (not even the hub) has
-    swapped that device's keys.</p>
+    swapped that device's keys.${strict ? ' <b>Level 3 messages go only to devices you mark as verified.</b>' : ''}</p>
     <ul>${directory.map(device => {
       const owner = person(device.email);
+      const mine = device.id === session.device.id;
+      const isVerified = e2e.isVerified(session.device, device.id);
+      const action = mine ? '<span class="pill green"><i></i>This device</span>'
+        : `<button class="button verify-button ${isVerified ? 'verified' : ''}" type="button" data-verify="${h(device.id)}"
+            aria-pressed="${isVerified}">${isVerified ? 'Verified' : 'Mark verified'}</button>`;
+      const note = strict && !mine && !isVerified ? '<small class="l3-skip">Won\'t receive Level 3 messages</small>' : '';
       return `<li>${avatar(owner, 26)}<div><b>${h(owner.name)}</b><small>${h(device.email)}</small></div>
-        <code>${h(e2e.safetyCode(device.id))}</code>
-        ${device.id === session.device.id ? '<span class="pill green"><i></i>This device</span>' : ''}</li>`;
+        <code>${h(e2e.safetyCode(device.id))}</code>${action}${note}</li>`;
     }).join('')}</ul></details>`;
 }
 
@@ -735,12 +764,16 @@ const messageBadges = {
   e2e: '<span class="e2e-badge ok" title="Decrypted and signature verified on this device">End-to-end</span>',
   legacy: '<span class="e2e-badge legacy" title="Stored before end-to-end encryption was enabled">Hub-encrypted, before E2E</span>',
   locked: '<span class="e2e-badge locked">Locked</span>',
+  retired: '<span class="e2e-badge locked" title="Forward secrecy">Key retired</span>',
   invalid: '<span class="e2e-badge invalid">Rejected</span>',
 };
+const unverifiedBadge = '<span class="e2e-badge locked" title="Compare this sender\'s safety code">Unverified sender</span>';
 const messageBodies = {
   locked: 'Sent before this device joined. Waiting for another member device to share the key.',
+  retired: 'Unreadable here: its 24-hour Level 3 key was deleted (forward secrecy).',
   invalid: 'This message failed its signature or decryption check and was not shown.',
 };
+const lockedLevel3 = 'Not sent to this device: the sender has not verified it yet.';
 
 function channelMembers(route) {
   const workspaces = new Set([session.workspace, route.peer]);
@@ -757,7 +790,8 @@ function selectChannel(route, animatePanel = true) {
   const panel = content.querySelector('.chat-panel');
   const members = channelMembers(route);
   panel.innerHTML = `${sectionHead(h(routeName(route)),
-    `${levels[route.level][0]} · End-to-end · RSA-3072 + ${levels[route.level][1]}`,
+    `${levels[route.level][0]} · End-to-end · ${route.level === 3 ? 'AES-256-GCM + 24-hour RSA-3072 keys'
+      : `RSA-3072 + ${levels[route.level][1]}`}`,
     `<div class="channel-meta"><span class="avatar-stack small">${members.slice(0, 6).map(item => avatar(item, 26)).join('')}
       ${members.length > 6 ? `<span>+${members.length - 6}</span>` : ''}</span>
       <span class="level level-${route.level}">Level ${route.level}</span></div>`)}
@@ -766,6 +800,10 @@ function selectChannel(route, animatePanel = true) {
     <form class="chat-form">
       <label class="entry-field">Message<textarea name="message" maxlength="2000" required rows="3"></textarea></label>
       ${needsConfirm ? '<label class="confirm-egress"><input type="checkbox" name="confirmed" required> I confirm this message can leave the enterprise.</label>' : ''}
+      ${needsConfirm ? `<label class="entry-field step-up" hidden>Your password (Level 3 asks again after 10 minutes)
+        <input type="password" name="stepup" autocomplete="current-password"></label>` : ''}
+      ${route.level === 3 ? `<p class="l3-note">${icon('lock', 14)} Level 3: sealed only for verified devices · 24-hour keys
+        (forward secrecy) · length hidden · deleted after 7 days${needsConfirm ? ' · password re-check' : ''}</p>` : ''}
       <p class="form-notice" role="alert" hidden></p>
       <div class="form-actions"><button class="button primary" type="submit">Send message ${icon('arrow', 17)}</button></div>
     </form>`;
@@ -775,6 +813,7 @@ function selectChannel(route, animatePanel = true) {
   const seen = new Set();
   const attempted = new Set();
   const safetySlot = panel.querySelector('.safety-slot');
+  const stepUp = form.querySelector('.step-up');
   let lastDirectory;
   let lastMessage;
   let id;
@@ -787,21 +826,24 @@ function selectChannel(route, animatePanel = true) {
       const [messages, directory] = await Promise.all([dataRequest(route, undefined, signal),
         channelDirectory(route, signal)]);
       if (signal.aborted || sequence !== loadSequence) return;
-      const directoryKey = directory.map(device => device.id).join();
+      const directoryKey = directory.map(device => `${device.id}:${e2e.isVerified(session.device, device.id)}`).join();
       if (directoryKey !== lastDirectory) {
         const open = safetySlot.querySelector('details')?.open;
-        safetySlot.innerHTML = safetyList(directory);
+        safetySlot.innerHTML = safetyList(directory, route);
         if (open) safetySlot.querySelector('details').open = true;
         lastDirectory = directoryKey;
       }
       const opened = await openMessages(route, messages, directory);
       if (signal.aborted || sequence !== loadSequence) return;
       shareMissingKeys(route, opened, directory, attempted, signal).catch(() => {});
-      const latest = opened.map(item => `${item.message.id}:${item.state}`).join() || null;
+      opened.forEach(item => {
+        item.unverified = route.level === 3 && item.state === 'e2e' && !e2e.isVerified(session.device, item.message.e2e.device);
+      });
+      const latest = opened.map(item => `${item.message.id}:${item.state}:${item.unverified}`).join() || null;
       if (latest === lastMessage) return;
       const initial = lastMessage === undefined;
       const nearEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-      list.innerHTML = opened.length ? opened.map(({message, state, text}) => {
+      list.innerHTML = opened.length ? opened.map(({message, state, text, unverified}) => {
         const author = message.author ? person(message.author, message.sender) : person(null, message.sender);
         const mine = message.author ? message.author === session.user.email : message.sender === session.workspace;
         const fresh = !initial && !seen.has(message.id);
@@ -809,8 +851,8 @@ function selectChannel(route, animatePanel = true) {
           ${avatar(author, 34)}
           <div class="bubble"><header><b>${h(author.name)}</b><span class="from">${h(workspaceName(message.sender))}</span>
           <time datetime="${h(message.created)}">${dateFormat.format(new Date(message.created))}</time>
-          ${messageBadges[state]}</header>
-          <p>${h(state in messageBodies ? messageBodies[state] : text)}</p></div></article>`;
+          ${unverified ? unverifiedBadge : messageBadges[state]}</header>
+          <p>${h(state === 'locked' && route.level === 3 ? lockedLevel3 : state in messageBodies ? messageBodies[state] : text)}</p></div></article>`;
       }).join('') : empty('No messages yet', 'Start the conversation below.');
       messages.forEach(message => seen.add(message.id));
       if (initial) enter(list, '.message');
@@ -843,8 +885,17 @@ function selectChannel(route, animatePanel = true) {
     fields.forEach(field => { field.disabled = true; });
     setNotice(notice, '');
     try {
+      const password = stepUp && !stepUp.hidden ? form.elements.namedItem('stepup').value : '';
+      if (password) {
+        await request('/api/e2e/step-up', {data: {password}, token: session.token, signal});
+        stepUp.hidden = true;
+      }
       // Seal on this device for every current device of every channel member, then send only the box.
-      const directory = await channelDirectory(route, signal);
+      let directory = await channelDirectory(route, signal);
+      if (route.level === 3) {
+        await registerL3(session);
+        directory = await l3Recipients(route, directory);
+      }
       const box = await e2e.seal(session.device, {scope: route.scope, level: route.level, id,
         author: session.user.email, text: message, directory});
       await dataRequest(route, {id, e2e: box, confirmed}, signal);
@@ -853,10 +904,24 @@ function selectChannel(route, animatePanel = true) {
       form.reset();
       await refresh();
     } catch (error) {
+      if (error.status === 428 && stepUp) {
+        stepUp.hidden = false;
+        fields.forEach(field => { field.disabled = false; });
+        form.elements.namedItem('stepup').focus();
+      }
       if (!expired(error, signal)) setNotice(notice, errorMessage(error));
     } finally {
       fields.forEach(field => { field.disabled = false; });
+      if (stepUp) form.elements.namedItem('stepup').value = '';
     }
+  });
+  safetySlot.addEventListener('click', async event => {
+    const button = event.target.closest('[data-verify]');
+    if (!button) return;
+    await e2e.setVerified(session.device, button.dataset.verify, button.getAttribute('aria-pressed') !== 'true');
+    lastDirectory = undefined;
+    lastMessage = undefined;
+    refresh();
   });
   refresh();
 }

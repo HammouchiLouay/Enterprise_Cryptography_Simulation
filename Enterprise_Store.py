@@ -94,6 +94,12 @@ class EncryptedStore:
     def open_row(self, scope, level, item, box):
         return unseal(self.encryption_key, f'row:{scope}:{item}', level, box)
 
+    def delete(self, scope, items):
+        if items:
+            with self.transaction(write=True) as db:
+                db.executemany('DELETE FROM data WHERE bucket = ? AND item = ?',
+                               [(self.bucket(scope), item) for item in items])
+
     def change(self, scope, level, item, apply):
         """Apply an idempotent create or a versioned update in one transaction."""
         bucket = self.bucket(scope)
