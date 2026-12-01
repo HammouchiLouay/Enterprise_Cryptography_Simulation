@@ -16,8 +16,8 @@ if not exist "certs\server.crt" (
 )
 
 echo.
-echo Workspace access codes:
-"%PY%" Enterprise_App.py --show-codes || goto :fail
+echo Fictive worker accounts (Partner accounts sign in through the Corvane SAML IdP):
+"%PY%" Enterprise_App.py --show-accounts || goto :fail
 echo.
 echo Opening https://localhost:55443 ... press Ctrl+C here to stop the server.
 start "" cmd /c "timeout /t 2 /nobreak >nul & start https://localhost:55443"

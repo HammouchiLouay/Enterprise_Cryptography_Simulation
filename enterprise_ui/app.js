@@ -1,5 +1,5 @@
 import {decrypt, encrypt, startKeyExchange} from './envelopes.js';
-import {escapeHtml as h, empty, icon, metric, pictogramTile, sectionHead, table} from './ui.js';
+import {avatar, escapeHtml as h, empty, icon, metric, pictogramTile, sectionHead, table} from './ui.js';
 
 const departments = {
   it: {
@@ -17,22 +17,26 @@ const departments = {
     singular: 'opportunity', owner: 'Account', description: 'Track leads, negotiations, and closed opportunities.',
     metrics: ['Leads', 'In negotiation', 'Closed'],
   },
-  partner: {name: 'External partner', label: 'Partner inbox', glyph: 'layers'},
+  partner: {name: 'Corvane Logistics', label: 'Partner inbox', glyph: 'layers'},
 };
 const levels = {
   1: ['Within department', 'AES-128-GCM'],
   2: ['Between departments', 'AES-256-GCM'],
   3: ['External boundary', 'AES-256-GCM'],
 };
+const pages = {work: 'work', chat: 'Secure chat', team: 'Team directory'};
 const content = document.querySelector('#content');
 const topbar = document.querySelector('#topbar');
 const sidebar = document.querySelector('#sidebar');
 const editor = document.querySelector('#editor');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const dateFormat = new Intl.DateTimeFormat(undefined, {
   month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric',
 });
+const relativeFormat = new Intl.RelativeTimeFormat(undefined, {numeric: 'auto'});
 
 let session;
+let people = new Map();
 let screen;
 let records = [];
 let currentRoute;
@@ -54,7 +58,7 @@ async function request(path, {data, token, signal, keepalive} = {}) {
   const response = await fetch(path, {
     method: data === undefined ? 'GET' : 'POST',
     headers, body: data === undefined ? undefined : JSON.stringify(data), signal, keepalive,
-    cache: 'no-store',
+    cache: 'no-store', credentials: 'same-origin',
   });
   const result = await response.json();
   if (!response.ok) throw new ApiError(response.status, result.error);
@@ -84,11 +88,89 @@ function clearView() {
   return viewRequests.signal;
 }
 
-function showLogin(message = '') {
+/* ---------- Motion helpers ---------- */
+
+const animate = () => !reducedMotion.matches;
+
+// Fade and lift each top-level block of a freshly rendered view, one after the other.
+function enter(root = content, selector = ':scope > *') {
+  if (!animate()) return;
+  root.querySelectorAll(selector).forEach((element, index) => {
+    element.classList.remove('enter');
+    element.style.setProperty('--stagger', Math.min(index, 12));
+    void element.offsetWidth;
+    element.classList.add('enter');
+  });
+}
+
+function countUp(element, target) {
+  if (!animate() || target === 0) {
+    element.textContent = target;
+    return;
+  }
+  const start = performance.now();
+  const step = now => {
+    const progress = Math.min((now - start) / 650, 1);
+    element.textContent = Math.round(target * (1 - (1 - progress) ** 3));
+    if (progress < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+function openDialog() {
+  editor.classList.remove('closing');
+  editor.showModal();
+}
+
+function closeDialog() {
+  if (!editor.open || editor.classList.contains('closing')) return;
+  if (!animate()) {
+    editor.close();
+    return;
+  }
+  editor.classList.add('closing');
+  editor.addEventListener('animationend', () => {
+    editor.classList.remove('closing');
+    editor.close();
+  }, {once: true});
+}
+
+editor.addEventListener('cancel', event => {
+  event.preventDefault();
+  closeDialog();
+});
+editor.addEventListener('close', () => {
+  if (!editor.open) editor.replaceChildren();
+});
+
+/* ---------- People ---------- */
+
+function person(email, fallbackWorkspace) {
+  return people.get(email) || {name: departments[fallbackWorkspace]?.name || 'Unknown', email: fallbackWorkspace};
+}
+
+function since(value) {
+  if (!value) return '';
+  const seconds = (new Date(value) - Date.now()) / 1000;
+  const units = [['day', 86400], ['hour', 3600], ['minute', 60]];
+  for (const [unit, size] of units) {
+    if (Math.abs(seconds) >= size) return relativeFormat.format(Math.round(seconds / size), unit);
+  }
+  return 'just now';
+}
+
+function workspaceName(workspace) {
+  return workspace === 'partner' ? session?.partner_organization || departments.partner.name : departments[workspace].name;
+}
+
+/* ---------- Sign-in ---------- */
+
+function resetShell() {
   clearView();
   session = undefined;
   records = [];
   currentRoute = undefined;
+  screen = undefined;
   if (editor.open) editor.close();
   editor.replaceChildren();
   sidebar.replaceChildren();
@@ -98,31 +180,51 @@ function showLogin(message = '') {
   document.documentElement.dataset.signedOut = '';
   topbar.innerHTML = `<div class="breadcrumb"><b>Enterprise Simulator</b></div>
     <span class="tls-state">${icon('lock', 15)} TLS 1.3</span>`;
+}
+
+function showChecking() {
+  resetShell();
+  content.innerHTML = `<div class="sso-check" role="status"><span class="spinner" aria-hidden="true"></span>
+    Checking single sign-on…</div>`;
+}
+
+function showLogin(message = '') {
+  resetShell();
   content.innerHTML = `<div class="login-layout">
     <section class="hero login-hero">
-      <div class="hero-copy"><h1>Enterprise Simulator</h1>
-        <p>Work inside a department or sign in as the external partner to test a message crossing the enterprise boundary.</p>
+      <div class="hero-copy"><p class="eyebrow">Meridian Dynamics</p><h1>Enterprise Simulator</h1>
+        <p>Sign in once with your Meridian account, or as a Corvane Logistics partner through their own SAML 2.0 identity provider.</p>
         ${tierList()}
       </div>
     </section>
     <section class="panel login-panel" aria-labelledby="sign-in">
-      <h2 id="sign-in">Sign in to a workspace</h2>
+      <p class="eyebrow">Meridian SSO</p>
+      <h2 id="sign-in">Sign in to your workspace</h2>
       <form id="login-form">
-        <fieldset class="workspace-choice"><legend>Workspace</legend>
-          <div>${Object.entries(departments).map(([id, item]) => `<label>
-            <input type="radio" name="workspace" value="${id}" ${id === 'it' ? 'checked' : ''}>
-            <span>${pictogramTile(item.glyph, 'nav-icon', 19)} ${item.name}</span>
-          </label>`).join('')}</div>
-        </fieldset>
-        <label class="entry-field">Access code
-          <input name="code" type="password" required maxlength="64" autocomplete="off"
+        <label class="entry-field">Work email
+          <input name="email" type="email" required autocomplete="username" spellcheck="false"
+            placeholder="name@meridian-dynamics.example">
+        </label>
+        <label class="entry-field">Password
+          <input name="password" type="password" required maxlength="128" autocomplete="current-password"
             autocapitalize="off" spellcheck="false">
         </label>
         <p class="form-notice" role="alert" hidden></p>
         <button class="button primary" type="submit">Sign in ${icon('arrow', 17)}</button>
       </form>
+      <details class="quick-pick"><summary>Choose a Meridian worker</summary>
+        <div class="quick-people" aria-live="polite"><span class="muted">Loading the directory…</span></div>
+        <p class="hint">Lab passwords are printed by <code>Start_Enterprise.bat</code> (or <code>Enterprise_App.py --show-accounts</code>).</p>
+      </details>
+      <div class="divider"><span>External partner</span></div>
+      <a class="button federated" href="/saml/login">
+        <span class="partner-logo" aria-hidden="true">CL</span>
+        <span><b>Sign in with Corvane Logistics</b><small>Federated identity · SAML 2.0</small></span>
+        ${icon('arrow', 17)}
+      </a>
     </section>
   </div>`;
+  enter(content.querySelector('.login-layout'));
   const form = document.querySelector('#login-form');
   const notice = form.querySelector('.form-notice');
   const submit = form.querySelector('button');
@@ -132,31 +234,73 @@ function showLogin(message = '') {
     submit.disabled = true;
     return;
   }
+  loadQuickPick(form);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const values = new FormData(form);
-    const codeField = form.elements.namedItem('code');
+    const passwordField = form.elements.namedItem('password');
     submit.disabled = true;
     setNotice(notice, '');
     try {
-      const exchange = await startKeyExchange();
-      const {server_key: serverKey, ...info} = await request('/api/session', {
-        data: {workspace: values.get('workspace'), code: values.get('code').trim(),
-               client_key: exchange.publicKey},
-      });
-      session = {...info, key: await exchange.finish(serverKey, info.workspace)};
-      codeField.value = '';
-      delete document.documentElement.dataset.signedOut;
-      document.documentElement.dataset.department = session.workspace;
-      sidebar.hidden = false;
-      navigate(session.workspace === 'partner' ? 'chat' : 'work');
+      await request('/sso/login', {data: {email: values.get('email').trim(), password: values.get('password').trim()}});
+      passwordField.value = '';
+      await openSession();
     } catch (error) {
       setNotice(notice, errorMessage(error));
-      codeField.select();
+      form.classList.remove('shake');
+      void form.offsetWidth;
+      form.classList.add('shake');
+      passwordField.select();
     } finally {
       submit.disabled = false;
     }
   });
+}
+
+async function loadQuickPick(form) {
+  const box = content.querySelector('.quick-people');
+  try {
+    const {people: list} = await request('/sso/accounts');
+    if (!box.isConnected) return;
+    box.innerHTML = ['it', 'hr', 'sales'].map(workspace => `<div class="quick-group">
+      <small>${departments[workspace].name}</small>
+      <div>${list.filter(item => item.workspace === workspace).map(item => `<button type="button" class="quick-person"
+        data-email="${h(item.email)}" title="${h(item.name)} · ${h(item.title)}">${avatar(item, 34)}<span class="sr-only">${h(item.name)}</span></button>`).join('')}</div>
+    </div>`).join('');
+    box.addEventListener('click', event => {
+      const button = event.target.closest('[data-email]');
+      if (!button) return;
+      form.elements.namedItem('email').value = button.dataset.email;
+      box.querySelectorAll('.quick-person').forEach(item => item.classList.toggle('picked', item === button));
+      form.elements.namedItem('password').focus();
+    });
+  } catch {
+    box.innerHTML = '<span class="muted">The directory is unavailable.</span>';
+  }
+}
+
+async function openSession() {
+  const exchange = await startKeyExchange();
+  const {server_key: serverKey, ...info} = await request('/api/session', {data: {client_key: exchange.publicKey}});
+  session = {...info, key: await exchange.finish(serverKey, info.workspace)};
+  people = new Map(session.people.map(item => [item.email, item]));
+  delete document.documentElement.dataset.signedOut;
+  document.documentElement.dataset.department = session.workspace;
+  renderShell();
+  navigate(session.workspace === 'partner' ? 'chat' : 'work');
+}
+
+async function boot() {
+  if (!window.isSecureContext || !globalThis.crypto?.subtle) {
+    showLogin();
+    return;
+  }
+  showChecking();
+  try {
+    await openSession();
+  } catch (error) {
+    showLogin(error.status === 401 ? '' : errorMessage(error));
+  }
 }
 
 function tierList() {
@@ -166,48 +310,98 @@ function tierList() {
     </li>`).join('')}</ul>`;
 }
 
-function renderNavigation() {
+/* ---------- Shell ---------- */
+
+function renderShell() {
   const workspace = departments[session.workspace];
+  const user = session.user;
   const links = session.workspace === 'partner' ? [] : [['work', workspace.work, workspace.glyph]];
-  links.push(['chat', 'Secure chat', 'file']);
+  links.push(['chat', 'Secure chat', 'file'], ['team', 'Team directory', 'users']);
+  const method = session.method === 'saml'
+    ? `Federated via SAML 2.0 · ${h(session.partner_organization)}` : 'Meridian SSO · password';
   sidebar.innerHTML = `<div class="sidebar-content">
     <div class="sidebar-heading"><div class="brand">
       ${pictogramTile('logo', 'brand-mark', 25)}
-      <div class="brand-copy"><strong>Enterprise Simulator</strong><small>${workspace.name}</small></div>
+      <div class="brand-copy"><strong>${h(user.organization)}</strong><small>${h(workspaceName(session.workspace))}</small></div>
     </div></div>
     <nav class="nav-group" aria-label="Workspace"><p class="nav-group-title">Workspace</p>
-      ${links.map(([page, label, glyph]) => `<button type="button" class="nav-link ${screen === page ? 'active' : ''}"
-          data-page="${page}" ${screen === page ? 'aria-current="page"' : ''}>
+      <span class="nav-indicator" aria-hidden="true"></span>
+      ${links.map(([page, label, glyph]) => `<button type="button" class="nav-link" data-page="${page}">
           ${pictogramTile(glyph, 'nav-icon', 19)} ${label}</button>`).join('')}
     </nav>
-    <div class="sidebar-footer"><div><i></i>${workspace.name} session</div><small>TLS 1.3 connection</small></div>
+    <div class="sidebar-footer">
+      <div class="account">${avatar(user, 38)}<span><b>${h(user.name)}</b><small>${h(user.title)}</small></span></div>
+      <small class="auth-method"><i></i>${method}</small>
+    </div>
   </div>`;
-  topbar.innerHTML = `<div class="breadcrumb">
-    <button type="button" class="icon-button mobile-menu" aria-label="Toggle workspace navigation"
-      aria-controls="sidebar" aria-expanded="false">${icon('menu')}</button>
-    <span>${workspace.name}</span>${icon('right', 13)}<b>${screen === 'work' ? workspace.work : 'Secure chat'}</b>
-    </div><div class="top-actions"><span class="tls-state">${icon('lock', 15)} TLS 1.3</span>
-      <button id="sign-out" class="button" type="button">Sign out</button></div>`;
+  sidebar.hidden = false;
+  enter(sidebar, '.sidebar-heading, .nav-link, .sidebar-footer');
   sidebar.querySelectorAll('[data-page]').forEach(button => {
     button.addEventListener('click', () => navigate(button.dataset.page));
   });
+}
+
+function renderTopbar() {
+  const workspace = departments[session.workspace];
+  const title = screen === 'work' ? workspace.work : pages[screen];
+  topbar.innerHTML = `<div class="breadcrumb">
+    <button type="button" class="icon-button mobile-menu" aria-label="Toggle workspace navigation"
+      aria-controls="sidebar" aria-expanded="false">${icon('menu')}</button>
+    <span>${h(workspaceName(session.workspace))}</span>${icon('right', 13)}<b class="crumb-title">${h(title)}</b>
+    </div><div class="top-actions"><span class="tls-state">${icon('lock', 15)} TLS 1.3</span>
+      <span class="account-chip" title="${h(session.user.name)} · ${h(session.user.email)}">${avatar(session.user, 30)}<span>${h(session.user.name.split(' ')[0])}</span></span>
+      <button id="sign-out" class="button" type="button">Sign out</button></div>`;
   topbar.querySelector('.mobile-menu').addEventListener('click', event => {
     const open = sidebar.classList.toggle('mobile-open');
     event.currentTarget.setAttribute('aria-expanded', String(open));
   });
-  topbar.querySelector('#sign-out').addEventListener('click', () => {
-    request('/api/logout', {token: session.token, data: {}, keepalive: true}).catch(() => {});
-    showLogin();
-  });
+  topbar.querySelector('#sign-out').addEventListener('click', signOut);
+}
+
+function signOut() {
+  request('/sso/logout', {token: session.token, data: {}, keepalive: true}).catch(() => {});
+  people = new Map();
+  showLogin();
+}
+
+function moveIndicator() {
+  const active = sidebar.querySelector('.nav-link.active');
+  const indicator = sidebar.querySelector('.nav-indicator');
+  if (!active || !indicator) return;
+  indicator.style.transform = `translateY(${active.offsetTop}px)`;
+  indicator.style.height = `${active.offsetHeight}px`;
+  indicator.classList.add('ready');
 }
 
 function navigate(page) {
   const signal = clearView();
+  const previous = screen;
   screen = page;
   sidebar.classList.remove('mobile-open');
-  renderNavigation();
-  if (page === 'work') renderWork(signal);
-  else renderChat();
+  for (const button of sidebar.querySelectorAll('[data-page]')) {
+    const active = button.dataset.page === page;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  moveIndicator();
+  renderTopbar();
+  const render = () => {
+    if (page === 'work') renderWork(signal);
+    else if (page === 'team') renderTeam();
+    else renderChat();
+    enter();
+    window.scrollTo({top: 0});
+  };
+  if (previous && previous !== page && animate() && content.children.length) {
+    content.classList.add('leaving');
+    setTimeout(() => {
+      content.classList.remove('leaving');
+      if (!signal.aborted) render();
+    }, 140);
+  } else {
+    render();
+  }
 }
 
 function expired(error, signal) {
@@ -219,19 +413,28 @@ function expired(error, signal) {
   return false;
 }
 
+/* ---------- Department work ---------- */
+
+function teamStack(workspace) {
+  const members = [...people.values()].filter(item => item.workspace === workspace);
+  return `<div class="avatar-stack" aria-label="${members.length} people in ${h(workspaceName(workspace))}">
+    ${members.map(item => avatar(item, 36)).join('')}<span>${members.length} people</span></div>`;
+}
+
 function renderWork(signal) {
   const workspace = departments[session.workspace];
   const route = session.routes.find(item => item.peer === null);
   content.innerHTML = `<section class="hero work-hero"><div class="hero-copy">
-    <p class="workspace-name">${workspace.name} workspace</p><h1>${workspace.label}</h1>
+    <p class="workspace-name">${workspace.name} workspace · Welcome back, ${h(session.user.name.split(' ')[0])}</p><h1>${workspace.label}</h1>
     <p>${workspace.description}</p>
-    <button type="button" id="new-record" class="button hero-button">${icon('plus', 17)} New ${workspace.singular}</button>
+    <div class="hero-actions"><button type="button" id="new-record" class="button hero-button">${icon('plus', 17)} New ${workspace.singular}</button>
+    ${teamStack(session.workspace)}</div>
   </div><div class="hero-art" aria-hidden="true">${pictogramTile(workspace.glyph, 'hero-icon', 64)}</div></section>
   <div id="work-metrics" class="metrics three" aria-label="Record counts"></div>
   <div class="enterprise-grid">
     <section class="panel records work-records">
       ${sectionHead(workspace.work, 'Visible within this department', '<button id="refresh-work" class="button" type="button">Refresh</button>')}
-      <div id="work-table" aria-live="polite"><div class="empty">Loading records…</div></div>
+      <div id="work-table" aria-live="polite"><div class="empty loading"><span class="spinner" aria-hidden="true"></span>Loading records…</div></div>
     </section>
     <section class="panel tier-panel">${sectionHead('Encryption policy', 'AES-GCM inside TLS 1.3')}${tierList()}</section>
   </div>`;
@@ -239,6 +442,7 @@ function renderWork(signal) {
   const newButton = document.querySelector('#new-record');
   const grid = document.querySelector('#work-table');
   const metrics = document.querySelector('#work-metrics');
+  let firstLoad = true;
 
   async function refresh() {
     const sequence = ++loadSequence;
@@ -248,18 +452,26 @@ function renderWork(signal) {
       if (signal.aborted || sequence !== loadSequence) return;
       records = result;
       const order = ['list', 'clock', 'check'];
-      metrics.innerHTML = workspace.metrics.map((label, i) => {
-        const count = records.filter(record => record.status === session.statuses[i]).length;
-        return metric(label, count, order[i], '');
-      }).join('');
+      metrics.innerHTML = workspace.metrics.map((label, i) => metric(label, 0, order[i], '')).join('');
+      metrics.querySelectorAll('.metric > strong').forEach((element, i) => {
+        countUp(element, records.filter(record => record.status === session.statuses[i]).length);
+      });
+      if (firstLoad) enter(metrics);
       grid.innerHTML = records.length
-        ? table(['Title', workspace.owner, 'Status', ''], records.map(record => [
-          `<strong>${h(record.title)}</strong><small>${h(record.category)}</small>`,
-          h(record.owner),
-          `<span class="pill ${record.status === session.statuses.at(-1) ? 'green' : 'neutral'}"><i></i>${h(record.status)}</span>`,
-          `<button type="button" class="button subtle" data-record="${h(record.id)}" aria-label="Edit ${h(record.title)}">Edit</button>`,
-        ]), {label: workspace.work})
+        ? table(['Title', workspace.owner, 'Status', 'Last update', ''], records.map(record => {
+          const updater = record.updated_by ? person(record.updated_by) : null;
+          return [
+            `<strong>${h(record.title)}</strong><small>${h(record.category)}</small>`,
+            h(record.owner),
+            `<span class="pill status-${session.statuses.indexOf(record.status)} ${record.status === session.statuses.at(-1) ? 'green' : 'neutral'}"><i></i>${h(record.status)}</span>`,
+            updater ? `<span class="who">${avatar(updater, 28)}<span>${h(updater.name)}<small>${h(since(record.updated || record.created))}</small></span></span>`
+              : `<small>${h(since(record.created))}</small>`,
+            `<button type="button" class="button subtle" data-record="${h(record.id)}" aria-label="Edit ${h(record.title)}">Edit</button>`,
+          ];
+        }), {label: workspace.work})
         : empty(`No ${workspace.work.toLowerCase()} yet`, `Create a ${workspace.singular} to get started.`);
+      if (firstLoad) enter(grid, 'tbody tr');
+      firstLoad = false;
     } catch (error) {
       if (sequence === loadSequence && !expired(error, signal)) {
         grid.innerHTML = empty('Could not load records', h(errorMessage(error)));
@@ -286,11 +498,19 @@ function editRecord(workspace, route, signal, refresh, record) {
   const id = record?.id ?? crypto.randomUUID();
   let operation;
   let previousInput;
+  const history = record ? [
+    record.created_by && `Created by ${h(person(record.created_by).name)} ${h(since(record.created))}`,
+    record.updated_by && `Last updated by ${h(person(record.updated_by).name)} ${h(since(record.updated || record.created))}`,
+  ].filter(Boolean) : [];
   editor.innerHTML = `<div class="panel-heading"><h2 id="editor-title">${record ? 'Edit' : 'New'} ${workspace.singular}</h2>
     <button type="button" class="icon-button" data-close aria-label="Close">${icon('close')}</button></div>
     <form class="record-form">
+      ${history.length ? `<p class="record-history">${history.join('<br>')}</p>` : ''}
       <label class="entry-field">Title<input name="title" required maxlength="100" value="${h(record?.title)}" autofocus></label>
-      <label class="entry-field">${workspace.owner}<input name="owner" required maxlength="80" value="${h(record?.owner)}"></label>
+      <label class="entry-field">${workspace.owner}<input name="owner" required maxlength="80" value="${h(record?.owner)}"
+        ${session.workspace === 'it' ? 'list="it-people"' : ''}></label>
+      ${session.workspace === 'it' ? `<datalist id="it-people">${[...people.values()].filter(item => item.workspace === 'it')
+        .map(item => `<option value="${h(item.name)}"></option>`).join('')}</datalist>` : ''}
       <label class="entry-field"><span id="record-category">Category</span>
         <select name="category" aria-labelledby="record-category">${optionList(session.categories, record?.category)}</select></label>
       <label class="entry-field"><span id="record-status">Status</span>
@@ -299,10 +519,10 @@ function editRecord(workspace, route, signal, refresh, record) {
       <div class="form-actions"><button type="button" class="button" data-close>Cancel</button>
         <button type="submit" class="button primary">Save ${workspace.singular}</button></div>
     </form>`;
-  editor.showModal();
+  openDialog();
   const form = editor.querySelector('form');
   const submit = form.querySelector('[type=submit]');
-  editor.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', () => editor.close()));
+  editor.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', closeDialog));
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(form));
@@ -316,7 +536,7 @@ function editRecord(workspace, route, signal, refresh, record) {
     try {
       await dataRequest(route, {...values, id, operation, version: record?.version ?? 0}, signal);
       if (signal.aborted) return;
-      if (editor.contains(form)) editor.close();
+      if (editor.contains(form)) closeDialog();
       refresh();
     } catch (error) {
       if (!expired(error, signal)) setNotice(form.querySelector('.form-notice'), errorMessage(error));
@@ -326,12 +546,32 @@ function editRecord(workspace, route, signal, refresh, record) {
   });
 }
 
-editor.addEventListener('close', () => {
-  if (!editor.open) editor.replaceChildren();
-});
+/* ---------- Team directory ---------- */
+
+function renderTeam() {
+  const order = [session.workspace, ...['it', 'hr', 'sales', 'partner'].filter(item => item !== session.workspace)];
+  content.innerHTML = `<div class="page-heading"><div><h1>Team directory</h1>
+    <p>Everyone who can sign in to the simulator. Corvane Logistics staff use federated accounts.</p></div></div>
+    ${order.map(workspace => {
+      const members = [...people.values()].filter(item => item.workspace === workspace);
+      const title = workspace === 'partner' ? `${session.partner_organization} · external partner` : `${departments[workspace].label}`;
+      return `<section class="panel team-group" data-workspace="${workspace}">
+        ${sectionHead(h(title), `${members.length} people${workspace === session.workspace ? ' · your team' : ''}`)}
+        <ul class="people-grid">${members.map(item => `<li class="person-card ${item.email === session.user.email ? 'me' : ''}">
+          ${avatar(item, 52)}
+          <div><strong>${h(item.name)}</strong><small>${h(item.title)}</small><span class="email">${h(item.email)}</span></div>
+          ${item.email === session.user.email ? '<span class="pill green"><i></i>You</span>' : ''}
+          ${item.workspace === 'partner' ? '<span class="pill saml">SAML</span>' : ''}
+        </li>`).join('')}</ul>
+      </section>`;
+    }).join('')}`;
+  content.querySelectorAll('.people-grid').forEach(grid => enter(grid, '.person-card'));
+}
+
+/* ---------- Secure chat ---------- */
 
 function routeName(route) {
-  return route.level === 1 ? `Inside ${departments[route.peer].name}` : departments[route.peer].name;
+  return route.level === 1 ? `Inside ${departments[route.peer].name}` : workspaceName(route.peer);
 }
 
 function renderChat() {
@@ -342,7 +582,7 @@ function renderChat() {
     <div class="chat-layout">
       <section class="panel channel-panel">${sectionHead('Channels', '')}<nav aria-label="Chat channels">
         ${routes.map(route => `<button class="channel-button" type="button" data-route="${route.scope}">
-          <strong>${routeName(route)}</strong><span class="level level-${route.level}">Level ${route.level}</span>
+          <strong>${h(routeName(route))}</strong><span class="level level-${route.level}">Level ${route.level}</span>
         </button>`).join('')}
       </nav></section>
       <section class="panel chat-panel" aria-label="Messages"></section>
@@ -350,10 +590,15 @@ function renderChat() {
   content.querySelectorAll('[data-route]').forEach(button => {
     button.addEventListener('click', () => selectChannel(routes.find(route => route.scope === button.dataset.route)));
   });
-  selectChannel(currentRoute);
+  selectChannel(currentRoute, false);
 }
 
-function selectChannel(route) {
+function channelMembers(route) {
+  const workspaces = new Set([session.workspace, route.peer]);
+  return [...people.values()].filter(item => workspaces.has(item.workspace));
+}
+
+function selectChannel(route, animatePanel = true) {
   const signal = clearView();
   currentRoute = route;
   for (const button of content.querySelectorAll('[data-route]')) {
@@ -361,17 +606,22 @@ function selectChannel(route) {
   }
   const needsConfirm = route.level === 3 && session.workspace !== 'partner';
   const panel = content.querySelector('.chat-panel');
-  panel.innerHTML = `${sectionHead(routeName(route), `${levels[route.level][0]} · ${levels[route.level][1]}`,
-    `<span class="level level-${route.level}">Level ${route.level}</span>`)}
-    <div class="message-list" role="log" aria-label="Recent messages"><div class="empty">Loading messages…</div></div>
+  const members = channelMembers(route);
+  panel.innerHTML = `${sectionHead(h(routeName(route)), `${levels[route.level][0]} · ${levels[route.level][1]}`,
+    `<div class="channel-meta"><span class="avatar-stack small">${members.slice(0, 6).map(item => avatar(item, 26)).join('')}
+      ${members.length > 6 ? `<span>+${members.length - 6}</span>` : ''}</span>
+      <span class="level level-${route.level}">Level ${route.level}</span></div>`)}
+    <div class="message-list" role="log" aria-label="Recent messages"><div class="empty loading"><span class="spinner" aria-hidden="true"></span>Loading messages…</div></div>
     <form class="chat-form">
       <label class="entry-field">Message<textarea name="message" maxlength="2000" required rows="3"></textarea></label>
       ${needsConfirm ? '<label class="confirm-egress"><input type="checkbox" name="confirmed" required> I confirm this message can leave the enterprise.</label>' : ''}
       <p class="form-notice" role="alert" hidden></p>
       <div class="form-actions"><button class="button primary" type="submit">Send message ${icon('arrow', 17)}</button></div>
     </form>`;
+  if (animatePanel) enter(panel);
   const list = panel.querySelector('.message-list');
   const form = panel.querySelector('form');
+  const seen = new Set();
   let lastMessage;
   let id;
   let previousText;
@@ -384,12 +634,21 @@ function selectChannel(route) {
       if (signal.aborted || sequence !== loadSequence) return;
       const latest = messages.at(-1)?.id ?? null;
       if (latest === lastMessage) return;
+      const initial = lastMessage === undefined;
       const nearEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-      list.innerHTML = messages.length ? messages.map(message => `<article class="message ${message.sender === session.workspace ? 'sent' : ''}">
-        <header><b>${h(departments[message.sender].name)}</b>
-        <time datetime="${h(message.created)}">${dateFormat.format(new Date(message.created))}</time></header>
-        <p>${h(message.message)}</p></article>`).join('') : empty('No messages yet');
-      if (nearEnd || lastMessage === undefined) list.scrollTop = list.scrollHeight;
+      list.innerHTML = messages.length ? messages.map(message => {
+        const author = message.author ? person(message.author, message.sender) : person(null, message.sender);
+        const mine = message.author ? message.author === session.user.email : message.sender === session.workspace;
+        const fresh = !initial && !seen.has(message.id);
+        return `<article class="message ${mine ? 'sent' : ''} ${fresh ? 'arrived' : ''}">
+          ${avatar(author, 34)}
+          <div class="bubble"><header><b>${h(author.name)}</b><span class="from">${h(workspaceName(message.sender))}</span>
+          <time datetime="${h(message.created)}">${dateFormat.format(new Date(message.created))}</time></header>
+          <p>${h(message.message)}</p></div></article>`;
+      }).join('') : empty('No messages yet', 'Start the conversation below.');
+      messages.forEach(message => seen.add(message.id));
+      if (initial) enter(list, '.message');
+      if (nearEnd || initial) list.scrollTo({top: list.scrollHeight, behavior: initial || !animate() ? 'auto' : 'smooth'});
       lastMessage = latest;
     } catch (error) {
       if (sequence === loadSequence && !expired(error, signal)) {
@@ -432,4 +691,5 @@ function selectChannel(route) {
   refresh();
 }
 
-showLogin();
+addEventListener('resize', moveIndicator);
+boot();

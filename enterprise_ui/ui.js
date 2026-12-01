@@ -14,7 +14,26 @@ export function icon(name, size = 19) {
   if (!Object.hasOwn(icons, name)) return pictogram(name,size) || pictogram('file',size);
   return `<svg class="glyph" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 }
-export const empty = (title,body='') => `<div class="empty">${icon('file',25)}<strong>${title}</strong>${body ? `<p>${body}</p>` : ''}</div>`;
+export function initials(name) {
+  const parts = String(name || '?').trim().split(/\s+/);
+  return (parts[0][0] + (parts.length > 1 ? parts.at(-1)[0] : '')).toUpperCase();
+}
+
+// Avatar slot for a worker. Shows `person.icon` (an image path from the icon library) once one is
+// assigned, otherwise the worker's initials on a colour derived from their email address.
+export function avatar(person, size = 32, {label = false} = {}) {
+  const name = person?.name || 'Unknown';
+  const key = person?.email || name;
+  let hash = 7;
+  for (const char of key) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  const face = person?.icon
+    ? `<img src="${escapeHtml(person.icon)}" alt="" width="${size}" height="${size}">`
+    : escapeHtml(person?.initials || initials(name));
+  const a11y = label ? `role="img" aria-label="${escapeHtml(name)}"` : 'aria-hidden="true"';
+  return `<span class="avatar" style="--avatar-size:${size}px;--avatar-hue:${hash % 360}" data-avatar="${escapeHtml(key)}" ${a11y}>${face}</span>`;
+}
+
+export const empty =(title,body='') => `<div class="empty">${icon('file',25)}<strong>${title}</strong>${body ? `<p>${body}</p>` : ''}</div>`;
 export const metric = (label,value,glyph,desc) => `<article class="metric"><div class="metric-top"><span>${label}</span>${pictogramTile(glyph,'metric-icon',23)}</div><strong>${value}</strong><span class="metric-note">${desc}</span></article>`;
 export const sectionHead = (title,desc,action='') => `<header class="panel-heading"><div><h2>${title}</h2>${desc ? `<p>${desc}</p>` : ''}</div>${action}</header>`;
 export function table(headers,rows,{numeric=[],footer,label,rowLabels=false}={}) {
