@@ -27,7 +27,9 @@ class Advertiser:
 
     def __init__(self, port, pin, addresses=None, instance=None):
         from Hub_Setup import lan_addresses
-        addresses = addresses or lan_addresses()
+        # Announce only the address on the default route. Other adapters (VirtualBox, Hyper-V, VPNs)
+        # are unreachable for phones and Pis, and DNS-SD clients usually take the first address.
+        addresses = addresses or lan_addresses()[:1]
         if not addresses:
             raise OSError('no LAN address found')
         machine = socket.gethostname().split('.')[0] or 'hub'
