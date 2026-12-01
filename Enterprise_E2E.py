@@ -1,0 +1,115 @@
+"""End-to-end encrypted chat: what the hub may check, and the shared message format (see PROTOCOL.md).
+
+Every device creates its own key pairs and keeps the private keys:
+  * RSA-OAEP-3072 (SHA-256) to receive message keys,
+  * RSA-PSS-3072 (SHA-256, 32-byte salt) to sign what it sends.
+The hub only stores the public keys (the "device directory") and the sealed messages. It can check
+the format, who is allowed to post where, and that a device belongs to its author, but it holds no
+key that opens a message. Each message has a fresh AES-GCM key (128-bit on Level 1, 256-bit on
+Levels 2 and 3), wrapped with RSA-OAEP once for every device of every channel member.
+"""
+import base64
+import binascii
+import hashlib
+import re
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+VERSION = 1
+RSA_BITS = 3072
+PSS_SALT = 32
+DEVICE_ID = re.compile(r'[0-9a-f]{32}')
+MAX_DEVICES_PER_USER = 8
+MAX_KEYS = 256
+MAX_CIPHERTEXT = 12_000
+AES_BYTES = {1: 16, 2: 32, 3: 32}
+OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=PSS_SALT)
+
+
+def b64(data):
+    return base64.b64encode(data).decode('ascii')
+
+
+def unb64(value, limit, exact=None):
+    if not isinstance(value, str) or len(value) > limit * 4 // 3 + 4:
+        raise ValueError('Invalid encoded value.')
+    try:
+        data = base64.b64decode(value, validate=True)
+    except binascii.Error as exc:
+        raise ValueError('Invalid encoded value.') from exc
+    if exact is not None and len(data) != exact:
+        raise ValueError('Invalid encoded length.')
+    return data
+
+
+def device_id(enc_spki, sig_spki):
+    """Also the device's safety code: it commits to both public keys."""
+    return hashlib.sha256(enc_spki + sig_spki).hexdigest()[:32]
+
+
+def safety_code(identifier):
+    return ' '.join(identifier[i:i + 4] for i in range(0, 32, 4)).upper()
+
+
+def load_public(spki):
+    key = serialization.load_der_public_key(spki)
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size != RSA_BITS or key.public_numbers().e != 65537:
+        raise ValueError(f'Device keys must be RSA-{RSA_BITS} with exponent 65537.')
+    return key
+
+
+def check_device(payload):
+    """Validate a device registration and return (id, enc_b64, sig_b64)."""
+    if not isinstance(payload, dict):
+        raise ValueError('Expected the device public keys.')
+    enc, sig = unb64(payload.get('enc'), 600), unb64(payload.get('sig'), 600)
+    load_public(enc), load_public(sig)
+    return device_id(enc, sig), b64(enc), b64(sig)
+
+
+def aad(scope, level, item, author, device):
+    return f'meridian-e2e:v{VERSION}|{scope}|{level}|{item}|{author}|{device}'.encode('utf-8')
+
+
+def signed_bytes(scope, level, item, author, device, iv, ct):
+    return f'meridian-e2e-sig:v{VERSION}|{scope}|{level}|{item}|{author}|{device}|{iv}|{ct}'.encode('utf-8')
+
+
+def check_keys(keys, allowed_devices):
+    if not isinstance(keys, dict) or not 0 < len(keys) <= MAX_KEYS:
+        raise ValueError('Expected wrapped message keys.')
+    for identifier, wrapped in keys.items():
+        if not DEVICE_ID.fullmatch(identifier) or identifier not in allowed_devices:
+            raise ValueError('A message key is addressed to a device outside this channel.')
+        unb64(wrapped, RSA_BITS // 8, exact=RSA_BITS // 8)
+    return dict(keys)
+
+
+def check_message(e2e, scope, level, item, author, author_devices, member_devices):
+    """Structural checks the hub can do without being able to read the message.
+
+    The signature is verified too, so the hub never stores a message that recipients would reject,
+    but recipients verify it themselves: they do not have to trust this check.
+    """
+    if not isinstance(e2e, dict) or e2e.get('v') != VERSION or e2e.get('level') != level:
+        raise ValueError('Expected an end-to-end encrypted message for this channel level.')
+    device = e2e.get('device')
+    if device not in author_devices:
+        raise ValueError('The sending device is not registered to this worker.')
+    iv, ct, sig = e2e.get('iv'), e2e.get('ct'), e2e.get('sig')
+    unb64(iv, 12, exact=12)
+    if len(unb64(ct, MAX_CIPHERTEXT)) < 17:
+        raise ValueError('Invalid ciphertext.')
+    keys = check_keys(e2e.get('keys'), member_devices)
+    if device not in keys:
+        raise ValueError('The sender must be able to read their own message.')
+    public = load_public(base64.b64decode(author_devices[device]['sig']))
+    try:
+        public.verify(unb64(sig, RSA_BITS // 8, exact=RSA_BITS // 8),
+                      signed_bytes(scope, level, item, author, device, iv, ct), PSS, hashes.SHA256())
+    except InvalidSignature as exc:
+        raise ValueError('The message signature does not match the sending device.') from exc
+    return {'v': VERSION, 'level': level, 'device': device, 'iv': iv, 'ct': ct, 'keys': keys, 'sig': sig}

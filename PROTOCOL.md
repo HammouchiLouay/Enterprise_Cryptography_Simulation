@@ -69,14 +69,53 @@ box     = nonce(12 random bytes) ‖ AES-GCM(key, nonce, plaintext = UTF-8 JSON,
 | Call | Request envelope | Response envelope |
 | --- | --- | --- |
 | `GET /api/data/<scope>` | none | `read`: an array of records or messages |
-| `POST /api/data/<scope>` | `write`: `{"id": uuid4, "message", "confirmed"}` for chat | `ack`: the stored message |
+| `POST /api/data/<scope>` | `write`: `{"id": uuid4, "e2e": sealed message, "confirmed"}` for chat, or `{"share": …}` (section 6) | `ack`: the stored message |
 
 Each direction derives its own key, and the label is bound as AAD. As a result, an envelope cannot be replayed into another route, level or direction.
 
-A stored chat message is `{"id", "sender": workspace, "recipient": workspace, "author": email, "message", "created": ISO-8601 UTC}`. The hub keeps it in SQLite, encrypted again under a storage key with the same level-dependent key size.
+A stored chat message is `{"id", "sender": workspace, "recipient": workspace, "author": email, "e2e": sealed message, "created": ISO-8601 UTC}`. The hub keeps it in SQLite, encrypted again under a storage key with the same level-dependent key size. Messages seeded before end-to-end encryption carry a plain `"message"` instead of `"e2e"`; apps label them "Hub-encrypted, before E2E".
 
-## 6. Trust model and limits
+## 6. End-to-end chat (RSA + AES)
 
-- The hub decrypts and re-encrypts every message, so this is not end-to-end encryption between devices.
+Chat content is encrypted on the sending device and decrypted only on the receiving devices. The envelopes above still protect it in transit, but the hub holds no key that opens a chat message. Work records are not end-to-end: the hub must read them to enforce statuses and versions.
+
+**Device keys.** Every device (browser profile, Android app, Pi client) creates two key pairs the first time a worker signs in, and keeps the private halves: in the browser they are non-extractable WebCrypto keys in IndexedDB, in the Pi client a PEM file with mode 0600.
+
+- `enc`: RSA-OAEP-3072, SHA-256 and MGF1-SHA-256, no label. Receives message keys.
+- `sig`: RSA-PSS-3072, SHA-256 and MGF1-SHA-256, 32-byte salt. Signs what the device sends.
+
+`device id = hex(SHA-256(enc SPKI ‖ sig SPKI))[:32]`. Shown in groups of four, it is the device's **safety code**.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `POST /api/e2e/devices` | `{"enc": base64 SPKI, "sig": base64 SPKI}` | `{"id"}`. At most 8 devices per worker. |
+| `GET /api/e2e/devices/<chat scope>` | none | `{"devices": [{"id", "email", "enc", "sig", "created"}]}` for every worker in both workspaces |
+
+Public keys are not secret, so these calls use plain JSON inside TLS 1.3 with the bearer token.
+
+**Sealing a message.** For each message the sender:
+
+```
+k    = random AES key: 16 bytes on level 1, 32 bytes on levels 2 and 3
+aad  = "meridian-e2e:v1|" scope "|" level "|" id "|" author "|" device
+ct   = AES-GCM(k, iv = 12 random bytes, plaintext = UTF-8 JSON {"message": text}, AAD = aad)
+keys = {device id: RSA-OAEP(device.enc, k)} for every channel device, including its own
+sig  = RSA-PSS(own sig key, "meridian-e2e-sig:v1|" scope "|" level "|" id "|" author "|" device "|" iv "|" ct)
+e2e  = {"v": 1, "level", "device", "iv", "ct", "keys", "sig"}     (iv, ct, keys and sig in base64)
+```
+
+The hub checks the format, that `device` belongs to the signed-in author, that every key is addressed to a device of the channel, and the signature. It cannot check the content.
+
+**Opening a message.** A receiver looks up the sending device in the directory, requires that it belongs to `author`, verifies the signature, unwraps its own key, checks its length against the level and decrypts. Any failure shows the message as rejected. A message with no key for this device is "locked".
+
+**History for new devices.** A device that joins later cannot read older messages. Any member device that can read a message wraps its key for the missing devices and posts `{"share": {message id: {device id: wrapped key}}}` to the chat route. The hub adds only keys for channel devices that do not have one yet; it never replaces a key, and the signed ciphertext cannot change, so a bad share can only produce a key that fails to open the message.
+
+## 7. Trust model and limits
+
+- Chat is end-to-end encrypted, but the hub runs the public-key directory. A malicious hub could add a device of its own or substitute a key. Workers detect that by comparing safety codes ("Verify safety codes" in each channel).
+- RSA-3072 gives about 128-bit security, matching AES-128 on level 1; AES-256 on levels 2 and 3 is stronger than the key wrap.
+- There is no forward secrecy for chat: whoever steals a device's private key can read the messages wrapped for it. Removing a lost device is not implemented in the lab.
+- Metadata (who wrote to which channel, and when) stays visible to the hub.
+- The web app is served by the hub. A hub that changed `e2e.js` could steal keys, which is a limit of every web-based E2E design; the Pi client does not have it.
 - The certificate pin protects native clients against a different certificate, even one signed by a trusted CA.
 - Lab passwords, accounts and data are fictive.

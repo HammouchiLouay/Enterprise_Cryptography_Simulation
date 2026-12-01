@@ -422,3 +422,23 @@ tr.enter { animation-name: fade-in; animation-delay: calc(var(--stagger, 0) * 30
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* ---------- End-to-end encryption ---------- */
+.e2e-badge { font-size: .6875rem; font-weight: 600; border-radius: 999px; padding: 1px 7px; white-space: nowrap; }
+.e2e-badge.ok { background: #e3f4ea; color: #1d6b3f; }
+.e2e-badge.legacy { background: #eef0f4; color: #545b69; }
+.e2e-badge.locked { background: #fff3d9; color: #7a5410; }
+.e2e-badge.invalid { background: #fde5e5; color: #9b1c1c; }
+.message.security-locked p, .message.security-invalid p { color: var(--muted); font-style: italic; }
+.message.security-invalid .bubble { border-color: #f1b5b5; }
+.safety-slot:empty { display: none; }
+.safety-codes { border-bottom: 1px solid var(--line); padding: 8px 20px; font-size: .8125rem; }
+.safety-codes summary { cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; }
+.safety-codes summary span { color: var(--muted); font-weight: 400; }
+.safety-codes > p { color: var(--muted); margin: 6px 0 8px; }
+.safety-codes ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.safety-codes li { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.safety-codes li > div { display: grid; min-width: 9rem; }
+.safety-codes li small { color: var(--muted); }
+.safety-codes code { font-size: .8125rem; letter-spacing: .04em; background: var(--tint); border-radius: 6px; padding: 2px 6px; }
+@media (max-width: 630px) { .safety-codes { padding-inline: 12px; } }

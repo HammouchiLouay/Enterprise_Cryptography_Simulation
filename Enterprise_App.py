@@ -24,6 +24,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from enterprise_client import certificate_spki_pin
+import Enterprise_E2E as e2e
 from Enterprise_Identity import (BY_EMAIL, ORGANIZATION, PARTNER_ORGANIZATION, WORKERS,
                                  SingleSignOn, lab_password)
 from Enterprise_SAML import ACS_PATH, IDP_PATH, PartnerIdP, SamlError, ServiceProvider, load_signing_key
@@ -48,6 +49,7 @@ ASSETS = {
     '/': ('index.html', 'text/html; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
     '/envelopes.js': ('envelopes.js', 'text/javascript; charset=utf-8'),
+    '/e2e.js': ('e2e.js', 'text/javascript; charset=utf-8'),
     '/ui.js': ('ui.js', 'text/javascript; charset=utf-8'),
     '/pictograms.js': ('pictograms.js', 'text/javascript; charset=utf-8'),
     '/autopost.js': ('autopost.js', 'text/javascript; charset=utf-8'),
@@ -217,18 +219,78 @@ class Enterprise:
             return sorted(rows, key=lambda row: row.get('updated') or row.get('created', ''), reverse=True)
         return sorted(self.store.read(route.scope, route.level, limit=60), key=lambda row: row['created'])
 
+    # ---------- End-to-end encryption: device directory ----------
+
+    def devices(self):
+        return self.store.read('e2e:devices', 2)
+
+    def register_device(self, session, payload):
+        identifier, enc, sig = e2e.check_device(payload)
+        mine = sorted((d for d in self.devices() if d['email'] == session.email), key=lambda d: d['created'])
+        if identifier not in {d['id'] for d in mine} and len(mine) >= e2e.MAX_DEVICES_PER_USER:
+            raise RequestError(409, f'A worker can have at most {e2e.MAX_DEVICES_PER_USER} devices.')
+        value = {'id': identifier, 'email': session.email, 'workspace': session.workspace,
+                 'enc': enc, 'sig': sig, 'created': timestamp()}
+
+        def register(previous):
+            if previous is None:
+                return value
+            if previous['email'] != session.email:
+                raise RequestError(409, 'This device key belongs to another worker.')
+            return previous
+        return self.store.change('e2e:devices', 2, identifier, register)
+
+    def channel_devices(self, route):
+        members = set(route.scope.split(':')[1:])
+        return {device['id']: device for device in self.devices() if device['workspace'] in members}
+
     def write(self, session, route, payload):
         if not isinstance(payload, dict):
             raise ValueError('Expected an encrypted object.')
         if route.peer is None:
             return self.write_work(session, route, payload)
+        devices = self.channel_devices(route)
+        if 'share' in payload:
+            return self.share_keys(route, payload['share'], devices)
         if route.level == 3 and session.workspace != 'partner' and payload.get('confirmed') is not True:
             raise RequestError(422, 'Confirm delivery to the external partner.')
         item = request_id(payload.get('id'))
+        mine = {key: device for key, device in devices.items() if device['email'] == session.email}
+        try:
+            sealed = e2e.check_message(payload.get('e2e'), route.scope, route.level, item, session.email,
+                                       mine, devices)
+        except ValueError as exc:
+            raise RequestError(422, str(exc)) from exc
+        # The hub stores routing metadata and the sealed message. It has no key for the content.
         value = {'id': item, 'sender': session.workspace, 'recipient': route.peer, 'author': session.email,
-                 'message': text_field(payload.get('message'), 2000), 'created': timestamp()}
+                 'e2e': sealed, 'created': timestamp()}
         return self.store.change(route.scope, route.level, item,
                                  lambda previous: create_once(previous, value))
+
+    def share_keys(self, route, shares, devices):
+        """Add wrapped message keys for devices that joined after a message was sent.
+
+        Any channel member who can read a message may wrap its key for another member's device.
+        Existing keys are never replaced, and the signed ciphertext cannot change, so a bad share can
+        only produce a key that fails to open the message.
+        """
+        if not isinstance(shares, dict) or len(shares) > 60:
+            raise ValueError('Expected message keys to share.')
+        for item, keys in shares.items():
+            request_id(item)
+            try:
+                keys = e2e.check_keys(keys, devices)
+            except ValueError as exc:
+                raise RequestError(422, str(exc)) from exc
+
+            def merge(previous, keys=keys):
+                if previous is None or 'e2e' not in previous:
+                    raise RequestError(404, 'No end-to-end message with this identifier.')
+                current = previous['e2e']['keys']
+                new = {key: value for key, value in keys.items() if key not in current}
+                return {**previous, 'e2e': {**previous['e2e'], 'keys': {**current, **new}}} if new else previous
+            self.store.change(route.scope, route.level, item, merge)
+        return {'ok': True}
 
     def write_work(self, session, route, payload):
         item = request_id(payload.get('id'))
@@ -445,11 +507,14 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
             self.send_json(200, app.sign_in(self.cookie(SSO_COOKIE), self.body()))
             return
         payload = self.body() if post else None
-        if path != '/api/logout' and not path.startswith('/api/data/'):
+        if path != '/api/logout' and not path.startswith(('/api/data/', '/api/e2e/')):
             raise RequestError(404, 'Page not found.')
 
         token = self.bearer()
         session = app.authenticate(token)
+        if path.startswith('/api/e2e/'):
+            self.e2e_directory(app, session, path, post, payload)
+            return
         if post and path == '/api/logout':
             app.sign_out(token)
             self.send_json(200, {'ok': True})
@@ -474,6 +539,21 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
         label = session.transport_label('ack' if post else 'read', route)
         box = seal(session.secret, label, route.level, value)
         self.send_json(200, {'box': base64.b64encode(box).decode('ascii')})
+
+    def e2e_directory(self, app, session, path, post, payload):
+        # Public keys are not secret, so this travels as plain JSON inside TLS 1.3. Their integrity is
+        # what matters: users compare safety codes to detect a hub that substitutes keys.
+        if post and path == '/api/e2e/devices':
+            device = app.register_device(session, payload)
+            self.send_json(200, {'id': device['id']})
+            return
+        scope = path.removeprefix('/api/e2e/devices/')
+        route = next((r for r in routes_for(session.workspace) if r.scope == scope and r.peer), None)
+        if post or route is None:
+            raise RequestError(404, 'Route not available in this workspace.')
+        devices = [{key: device[key] for key in ('id', 'email', 'enc', 'sig', 'created')}
+                   for device in app.channel_devices(route).values()]
+        self.send_json(200, {'devices': sorted(devices, key=lambda d: (d['email'], d['created']))})
 
     def saml_login(self, app):
         try:

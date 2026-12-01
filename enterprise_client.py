@@ -6,6 +6,7 @@ ECDH P-256 session key, and AES-GCM envelopes whose key size follows the route's
 Only the `cryptography` package is needed, so it stays light enough for a Raspberry Pi.
 """
 import base64
+import os
 import hashlib
 import http.client
 import json
@@ -15,13 +16,17 @@ import ssl
 import uuid
 from html import unescape
 from http.cookies import SimpleCookie
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+import Enterprise_E2E as e2e
 
 SALT = b'enterprise-lab-v1'
 KEY_BYTES = {1: 16, 2: 32, 3: 32}
@@ -123,11 +128,96 @@ def pretty_pin(pin):
     return ':'.join(pin[i:i + 2] for i in range(0, len(pin), 2)).upper()
 
 
+# ---------- End-to-end encryption (identical in the browser, see enterprise_ui/e2e.js) ----------
+
+class DeviceKeys:
+    """This device's RSA-OAEP (receive) and RSA-PSS (sign) key pairs. Private keys never leave it."""
+
+    def __init__(self, enc, sig):
+        self.enc, self.sig = enc, sig
+        der = lambda key: key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        self.enc_spki, self.sig_spki = der(enc), der(sig)
+        self.id = e2e.device_id(self.enc_spki, self.sig_spki)
+
+    @classmethod
+    def create(cls):
+        new = lambda: rsa.generate_private_key(public_exponent=65537, key_size=e2e.RSA_BITS)
+        return cls(new(), new())
+
+    @classmethod
+    def load_or_create(cls, path=None):
+        """Keep the keys in a private file (mode 600) so the device stays the same across runs."""
+        if path is None:
+            return cls.create()
+        path = Path(path)
+        if path.exists():
+            pems = re.findall(rb'-----BEGIN PRIVATE KEY-----.+?-----END PRIVATE KEY-----', path.read_bytes(), re.S)
+            return cls(*(serialization.load_pem_private_key(pem, None) for pem in pems))
+        device = cls.create()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pem = lambda key: key.private_bytes(Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                            serialization.NoEncryption())
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(pem(device.enc) + pem(device.sig))
+        return device
+
+    def registration(self):
+        return {'enc': e2e.b64(self.enc_spki), 'sig': e2e.b64(self.sig_spki)}
+
+    def wrap(self, raw_key, enc_b64):
+        public = serialization.load_der_public_key(base64.b64decode(enc_b64))
+        return e2e.b64(public.encrypt(raw_key, e2e.OAEP))
+
+
+def seal_e2e(device, scope, level, item, author, text, directory):
+    """Encrypt for every device in `directory` ({id: {'enc': ...}}) and sign as this device."""
+    raw = secrets.token_bytes(e2e.AES_BYTES[level])
+    iv = secrets.token_bytes(12)
+    plaintext = json.dumps({'message': text}, ensure_ascii=False).encode('utf-8')
+    ct = AESGCM(raw).encrypt(iv, plaintext, e2e.aad(scope, level, item, author, device.id))
+    iv64, ct64 = e2e.b64(iv), e2e.b64(ct)
+    keys = {identifier: device.wrap(raw, entry['enc']) for identifier, entry in directory.items()}
+    keys[device.id] = device.wrap(raw, e2e.b64(device.enc_spki))
+    signature = device.sig.sign(e2e.signed_bytes(scope, level, item, author, device.id, iv64, ct64),
+                                e2e.PSS, hashes.SHA256())
+    return {'v': e2e.VERSION, 'level': level, 'device': device.id, 'iv': iv64, 'ct': ct64,
+            'keys': keys, 'sig': e2e.b64(signature)}
+
+
+def open_e2e(device, message, scope, directory):
+    """Return (state, text, raw_key). state: 'e2e', 'locked' (no key for this device) or 'invalid'."""
+    box, author = message['e2e'], message['author']
+    sender = directory.get(box['device'])
+    if sender is None or sender['email'] != author:
+        return 'invalid', None, None
+    try:
+        serialization.load_der_public_key(base64.b64decode(sender['sig'])).verify(
+            base64.b64decode(box['sig']),
+            e2e.signed_bytes(scope, box['level'], message['id'], author, box['device'], box['iv'], box['ct']),
+            e2e.PSS, hashes.SHA256())
+    except InvalidSignature:
+        return 'invalid', None, None
+    wrapped = box['keys'].get(device.id)
+    if wrapped is None:
+        return 'locked', None, None
+    try:
+        raw = device.enc.decrypt(base64.b64decode(wrapped), e2e.OAEP)
+        if len(raw) != e2e.AES_BYTES[box['level']]:
+            raise ValueError('wrong key size for the level')
+        plaintext = AESGCM(raw).decrypt(base64.b64decode(box['iv']), base64.b64decode(box['ct']),
+                                        e2e.aad(scope, box['level'], message['id'], author, box['device']))
+        return 'e2e', json.loads(plaintext)['message'], raw
+    except (ValueError, InvalidTag, KeyError):
+        return 'invalid', None, None
+
+
 # ---------- Hub client ----------
 
 class HubClient:
-    def __init__(self, host, port, pin, timeout=10):
+    def __init__(self, host, port, pin, timeout=10, device=None):
         self.host, self.port, self.pin, self.timeout = host, int(port), normalize_pin(pin), timeout
+        self.device = device or DeviceKeys.create()
         self.cookies = {}
         self.session = None
         self.secret = None
@@ -227,6 +317,7 @@ class HubClient:
         shared = private.exchange(ec.ECDH(), peer)
         self.secret = session_secret(shared, session['workspace'], client_public, server_public)
         self.session = session
+        self.json('POST', '/api/e2e/devices', self.device.registration(), token=session['token'])
         return session
 
     def logout(self):
@@ -246,15 +337,45 @@ class HubClient:
     def person(self, email):
         return next((p for p in self.session['people'] if p['email'] == email), None)
 
-    def read(self, route):
-        result = self.json('GET', f'/api/data/{route["scope"]}', token=self.session['token'])
-        box = base64.b64decode(result['box'])
-        return json.loads(open_bytes(self.secret, 'read', route['level'], route['scope'], box))
+    def directory(self, route):
+        result = self.json('GET', f'/api/e2e/devices/{route["scope"]}', token=self.session['token'])
+        return {device['id']: device for device in result['devices']}
 
-    def send(self, route, message, confirmed=False):
-        value = {'id': str(uuid.uuid4()), 'message': message, 'confirmed': confirmed}
+    def _post(self, route, value):
         box = seal_bytes(self.secret, 'write', route['level'], route['scope'], json.dumps(value).encode('utf-8'))
         result = self.json('POST', f'/api/data/{route["scope"]}', {'box': base64.b64encode(box).decode()},
                            token=self.session['token'])
         return json.loads(open_bytes(self.secret, 'ack', route['level'], route['scope'],
                                      base64.b64decode(result['box'])))
+
+    def read(self, route, share=True):
+        """Messages with 'message' filled in and 'security' set to 'e2e', 'legacy', 'locked' or 'invalid'.
+
+        Readable messages whose key is missing for another member's newer device are re-wrapped for
+        that device, so a new device gets the history once any member device has been online.
+        """
+        result = self.json('GET', f'/api/data/{route["scope"]}', token=self.session['token'])
+        rows = json.loads(open_bytes(self.secret, 'read', route['level'], route['scope'],
+                                     base64.b64decode(result['box'])))
+        directory = self.directory(route)
+        shares = {}
+        for row in rows:
+            if 'e2e' not in row:
+                row['security'] = 'legacy'
+                continue
+            row['security'], row['message'], raw = open_e2e(self.device, row, route['scope'], directory)
+            if raw is not None:
+                missing = {i: self.device.wrap(raw, d['enc']) for i, d in directory.items()
+                           if i not in row['e2e']['keys']}
+                if missing and len(shares) < 60:
+                    shares[row['id']] = missing
+        if share and shares:
+            self._post(route, {'share': shares})
+        return rows
+
+    def send(self, route, message, confirmed=False):
+        item = str(uuid.uuid4())
+        sealed = seal_e2e(self.device, route['scope'], route['level'], item, self.session['user']['email'],
+                          message, self.directory(route))
+        sent = self._post(route, {'id': item, 'e2e': sealed, 'confirmed': confirmed})
+        return {**sent, 'message': message, 'security': 'e2e'}

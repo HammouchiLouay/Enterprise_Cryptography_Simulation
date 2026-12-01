@@ -20,8 +20,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+import enterprise_client as client_lib
 from Enterprise_App import SAML_COOKIE, SSO_COOKIE, Enterprise, EnterpriseServer
 from Enterprise_Identity import BY_EMAIL, WORKERS
+import Enterprise_E2E as e2e
 from Enterprise_Store import KEY_BYTES, SALT, unseal, seal
 from Generate_TLS_Cert import create_certificate
 from HTTPS_Chat import tls_client_context, tls_server_context
@@ -36,6 +38,7 @@ class EnterpriseIntegrationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cert, key = create_certificate(cls.temp.name, ip_addresses=['192.0.2.10'])
+        cls.pin = client_lib.certificate_spki_pin(cert)
         cls.context = tls_client_context(cert)
         cls.database = Path(cls.temp.name) / 'lab.sqlite3'
         cls.master = secrets.token_bytes(32)
@@ -177,22 +180,81 @@ class EnterpriseIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Enterprise(self.database, secrets.token_bytes(32))
 
+    def client(self, workspace, device=None):
+        client = client_lib.HubClient('127.0.0.1', self.server.server_port, self.pin, device=device)
+        email = PEOPLE[workspace]
+        (client.login_partner if workspace == 'partner' else client.login)(email, self.passwords[email])
+        return client
+
+    @staticmethod
+    def route(client, scope):
+        return next(route for route in client.session['routes'] if route['scope'] == scope)
+
     def test_routes_apply_all_tiers_and_scope_partner_delivery(self):
         self.assertEqual(KEY_BYTES, {1: 16, 2: 32, 3: 32})
-        it, hr, sales, partner = (self.sign_in(workspace)
-                                  for workspace in ('it', 'hr', 'sales', 'partner'))
+        it, hr, sales, partner = (self.client(workspace) for workspace in ('it', 'hr', 'sales', 'partner'))
         cases = [('chat:it', 1, it), ('chat:hr:it', 2, hr), ('chat:it:partner', 3, partner)]
         for scope, level, receiver in cases:
             with self.subTest(level=level):
-                message = {'id': str(uuid4()), 'message': f'Tier {level} check'}
-                self.channel(it, scope, level, message, status=422 if level == 3 else 200)
-                sent = self.channel(it, scope, level, {**message, 'confirmed': True})
+                route = self.route(it, scope)
+                self.assertEqual(route['level'], level)
+                text = f'Tier {level} check {uuid4()}'
+                if level == 3:
+                    with self.assertRaises(client_lib.HubError):
+                        it.send(route, text)
+                sent = it.send(route, text, confirmed=True)
                 self.assertEqual(sent['author'], PEOPLE['it'])
-                self.assertIn(sent, self.channel(receiver, scope, level))
-                self.assertEqual(self.channel(receiver, scope, level).count(sent), 1)
-        self.channel(sales, 'chat:hr:it', 2, status=404)
-        self.channel(partner, 'chat:it', 1, status=404)
-        self.channel(hr, 'chat:it:partner', 3, status=404)
+                # The message key size follows the level; the RSA-wrapped key decrypts to it.
+                raw = it.device.enc.decrypt(base64.b64decode(sent['e2e']['keys'][it.device.id]), e2e.OAEP)
+                self.assertEqual(len(raw), KEY_BYTES[level])
+                received = [m for m in receiver.read(self.route(receiver, scope)) if m['id'] == sent['id']]
+                self.assertEqual([(m['message'], m['security']) for m in received], [(text, 'e2e')])
+        for client, scope in ((sales, 'chat:hr:it'), (partner, 'chat:it'), (hr, 'chat:it:partner')):
+            with self.assertRaises(client_lib.HubError):
+                client.json('GET', f'/api/data/{scope}', token=client.session['token'])
+            with self.assertRaises(client_lib.HubError):
+                client.directory({'scope': scope})
+
+    def test_hub_stores_only_sealed_messages_it_cannot_read(self):
+        hr, it = self.client('hr'), self.client('it')
+        route = self.route(hr, 'chat:hr:it')
+        secret_text = f'Salary review for Kwame {uuid4()}'
+        sent = hr.send(route, secret_text)
+        stored = [row for row in self.app.read(next(r for r in __import__('Enterprise_App').routes_for('hr')
+                                                     if r.scope == 'chat:hr:it')) if row['id'] == sent['id']]
+        self.assertEqual(len(stored), 1)
+        self.assertNotIn('message', stored[0])
+        self.assertNotIn(secret_text, json.dumps(stored))
+        self.assertNotIn(secret_text.encode(), self.database.read_bytes())
+        # Plain text is refused: chat must be sealed on the device.
+        with self.assertRaises(client_lib.HubError):
+            hr._post(route, {'id': str(uuid4()), 'message': 'plain text'})
+        # A forged signature or a message signed for another channel level is refused.
+        item = str(uuid4())
+        sealed = client_lib.seal_e2e(hr.device, 'chat:hr:it', 2, item, PEOPLE['hr'], 'x', hr.directory(route))
+        for broken in ({**sealed, 'sig': sealed['sig'][:-8] + 'AAAAAAA='}, {**sealed, 'level': 1},
+                       {**sealed, 'keys': {**sealed['keys'], 'f' * 32: next(iter(sealed['keys'].values()))}}):
+            with self.assertRaises(client_lib.HubError):
+                hr._post(route, {'id': item, 'e2e': broken})
+        # Another worker cannot post with HR's device.
+        with self.assertRaises(client_lib.HubError):
+            it._post(self.route(it, 'chat:hr:it'), {'id': item, 'e2e': sealed})
+        self.assertEqual(it.read(self.route(it, 'chat:hr:it'))[-1]['message'], secret_text)
+
+    def test_a_new_device_receives_history_from_another_member_device(self):
+        sales = self.client('sales')
+        route = self.route(sales, 'chat:sales')
+        text = f'Pipeline note {uuid4()}'
+        sent = sales.send(route, text)
+        laptop = client_lib.DeviceKeys.create()
+        late = self.client('sales', device=laptop)
+        mine = next(m for m in late.read(route, share=False) if m['id'] == sent['id'])
+        self.assertEqual(mine['security'], 'locked')  # Sent before this device existed.
+        sales.read(route)  # An online member device re-wraps the key for the new device.
+        mine = next(m for m in late.read(route) if m['id'] == sent['id'])
+        self.assertEqual((mine['security'], mine['message']), ('e2e', text))
+        # Seeded history from before E2E is labelled as such.
+        self.assertIn('legacy', {m['security'] for m in late.read(route)})
 
     def test_key_exchange_rejects_bad_shares_and_never_sends_the_secret(self):
         sso = self.password_login(PEOPLE['it'])

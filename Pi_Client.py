@@ -16,7 +16,11 @@ import sys
 import threading
 from datetime import datetime
 
-from enterprise_client import LEVEL_NAMES, HubClient, HubError, certificate_spki_pin, normalize_pin
+from pathlib import Path
+
+from enterprise_client import (LEVEL_NAMES, DeviceKeys, HubClient, HubError, certificate_spki_pin,
+                               normalize_pin)
+import Enterprise_E2E as e2e
 
 NAMES = {'it': 'IT', 'hr': 'HR', 'sales': 'Sales', 'partner': 'Corvane Logistics'}
 POLL_SECONDS = 3
@@ -48,7 +52,11 @@ class Chat:
             self.seen.add(message['id'])
             when = datetime.fromisoformat(message['created']).astimezone().strftime('%d %b %H:%M')
             marker = '>' if message.get('author') == self.client.session['user']['email'] else ' '
-            self.out(f'{marker} [{when}] {self.author(message)}: {message["message"]}')
+            security = message.get('security')
+            text = {'locked': '[sent before this device joined; waiting for a member device to share the key]',
+                    'invalid': '[REJECTED: signature or encryption check failed]'}.get(security, message.get('message'))
+            badge = {'e2e': '', 'legacy': ' (hub-encrypted, before E2E)'}.get(security, '')
+            self.out(f'{marker} [{when}] {self.author(message)}: {text}{badge}')
         if announce:
             self.out('')
 
@@ -115,7 +123,11 @@ def main():
             parser.exit(1, 'No hub announced itself on this network. Use --hub and --pin.\n')
         host, port, fingerprint = hubs[0]['address'], hubs[0]['port'], hubs[0]['pin']
         print(f'Found {hubs[0]["name"]} at {host}:{port}, key pin {fingerprint}')
-    client = HubClient(host, port or 55443, fingerprint)
+    # This device's end-to-end keys: RSA-3072 private keys that never leave this machine.
+    keys_file = Path.home() / '.local/share/meridian-workspace/e2e' / f'{args.email.strip().lower()}.pem'
+    if not keys_file.exists():
+        print('Creating this device\'s end-to-end encryption keys (RSA-3072, a few seconds on a Pi)...')
+    client = HubClient(host, port or 55443, fingerprint, device=DeviceKeys.load_or_create(keys_file))
     password = getpass.getpass(f'Password for {args.email}: ')
     try:
         session = (client.login_partner if args.partner else client.login)(args.email.strip().lower(), password)
@@ -125,6 +137,7 @@ def main():
     method = 'SAML 2.0 via Corvane Logistics' if session['method'] == 'saml' else 'Meridian SSO'
     print(f'Signed in as {user["name"]} ({user["title"]}, {NAMES[session["workspace"]]}) · {method}')
     print(f'Hub key pinned: {fingerprint[:16]}… · TLS 1.3 · ECDH P-256 session key')
+    print(f'End-to-end: messages are sealed on this device. Safety code {e2e.safety_code(client.device.id)}')
 
     chat = Chat(client)
     chat.channels()

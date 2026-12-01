@@ -1,3 +1,4 @@
+import * as e2e from './e2e.js';
 import {decrypt, encrypt, startKeyExchange} from './envelopes.js';
 import {avatar, escapeHtml as h, empty, icon, metric, pictogramTile, sectionHead, table} from './ui.js';
 
@@ -360,7 +361,16 @@ async function typeInto(field, text) {
 async function openSession() {
   const exchange = await startKeyExchange();
   const {server_key: serverKey, ...info} = await request('/api/session', {data: {client_key: exchange.publicKey}});
-  session = {...info, key: await exchange.finish(serverKey, info.workspace)};
+  const active = {...info, key: await exchange.finish(serverKey, info.workspace)};
+  // End-to-end keys belong to this device: created once, never sent anywhere. Only the public halves
+  // are registered with the hub so other members can encrypt for this device.
+  active.device = await e2e.loadDevice(active.user.email, () => {
+    content.innerHTML = `<div class="sso-check" role="status"><span class="spinner" aria-hidden="true"></span>
+      Creating this device's end-to-end keys (RSA-3072, one time only)…</div>`;
+  });
+  await request('/api/e2e/devices', {data: e2e.registration(active.device), token: active.token});
+  active.opened = new Map();
+  session = active;
   people = new Map(session.people.map(item => [item.email, item]));
   delete document.documentElement.dataset.signedOut;
   document.documentElement.dataset.department = session.workspace;
@@ -671,6 +681,67 @@ function renderChat() {
   selectChannel(currentRoute, false);
 }
 
+async function channelDirectory(route, signal) {
+  const {devices} = await request(`/api/e2e/devices/${route.scope}`, {token: session.token, signal});
+  return devices;
+}
+
+// Decrypts and verifies each message on this device. Results are cached per message and ciphertext;
+// a locked message is retried because another member device may share its key later.
+async function openMessages(route, messages, directory) {
+  const byId = new Map(directory.map(device => [device.id, device]));
+  return Promise.all(messages.map(async message => {
+    if (!message.e2e) return {message, state: 'legacy', text: message.message};
+    const cacheKey = `${route.scope}|${message.id}|${message.e2e.ct}`;
+    let result = session.opened.get(cacheKey);
+    if (!result || result.state === 'locked') {
+      result = await e2e.open(session.device, message, route.scope, byId);
+      session.opened.set(cacheKey, result);
+    }
+    return {message, ...result};
+  }));
+}
+
+// Re-wrap the keys of messages this device can read for member devices that are missing them
+// (a colleague's new phone, a Pi added later). The hub never sees the message keys in clear.
+async function shareMissingKeys(route, opened, directory, attempted, signal) {
+  const share = {};
+  for (const item of opened) {
+    if (item.state !== 'e2e' || Object.keys(share).length >= 60) continue;
+    const missing = directory.filter(device => !item.message.e2e.keys[device.id]
+      && !attempted.has(`${item.message.id}|${device.id}`));
+    if (!missing.length) continue;
+    missing.forEach(device => attempted.add(`${item.message.id}|${device.id}`));
+    share[item.message.id] = await e2e.wrapFor(item.raw, missing);
+  }
+  if (Object.keys(share).length) await dataRequest(route, {share}, signal);
+  return Object.keys(share).length;
+}
+
+function safetyList(directory) {
+  return `<details class="safety-codes"><summary>${icon('lock', 15)} Verify safety codes
+    <span>${directory.length} device${directory.length === 1 ? '' : 's'} in this channel</span></summary>
+    <p>Compare a code with its owner in person or on a call. If it matches, nobody (not even the hub) has
+    swapped that device's keys.</p>
+    <ul>${directory.map(device => {
+      const owner = person(device.email);
+      return `<li>${avatar(owner, 26)}<div><b>${h(owner.name)}</b><small>${h(device.email)}</small></div>
+        <code>${h(e2e.safetyCode(device.id))}</code>
+        ${device.id === session.device.id ? '<span class="pill green"><i></i>This device</span>' : ''}</li>`;
+    }).join('')}</ul></details>`;
+}
+
+const messageBadges = {
+  e2e: '<span class="e2e-badge ok" title="Decrypted and signature verified on this device">End-to-end</span>',
+  legacy: '<span class="e2e-badge legacy" title="Stored before end-to-end encryption was enabled">Hub-encrypted, before E2E</span>',
+  locked: '<span class="e2e-badge locked">Locked</span>',
+  invalid: '<span class="e2e-badge invalid">Rejected</span>',
+};
+const messageBodies = {
+  locked: 'Sent before this device joined. Waiting for another member device to share the key.',
+  invalid: 'This message failed its signature or decryption check and was not shown.',
+};
+
 function channelMembers(route) {
   const workspaces = new Set([session.workspace, route.peer]);
   return [...people.values()].filter(item => workspaces.has(item.workspace));
@@ -685,10 +756,12 @@ function selectChannel(route, animatePanel = true) {
   const needsConfirm = route.level === 3 && session.workspace !== 'partner';
   const panel = content.querySelector('.chat-panel');
   const members = channelMembers(route);
-  panel.innerHTML = `${sectionHead(h(routeName(route)), `${levels[route.level][0]} · ${levels[route.level][1]}`,
+  panel.innerHTML = `${sectionHead(h(routeName(route)),
+    `${levels[route.level][0]} · End-to-end · RSA-3072 + ${levels[route.level][1]}`,
     `<div class="channel-meta"><span class="avatar-stack small">${members.slice(0, 6).map(item => avatar(item, 26)).join('')}
       ${members.length > 6 ? `<span>+${members.length - 6}</span>` : ''}</span>
       <span class="level level-${route.level}">Level ${route.level}</span></div>`)}
+    <div class="safety-slot"></div>
     <div class="message-list" role="log" aria-label="Recent messages"><div class="empty loading"><span class="spinner" aria-hidden="true"></span>Loading messages…</div></div>
     <form class="chat-form">
       <label class="entry-field">Message<textarea name="message" maxlength="2000" required rows="3"></textarea></label>
@@ -700,6 +773,9 @@ function selectChannel(route, animatePanel = true) {
   const list = panel.querySelector('.message-list');
   const form = panel.querySelector('form');
   const seen = new Set();
+  const attempted = new Set();
+  const safetySlot = panel.querySelector('.safety-slot');
+  let lastDirectory;
   let lastMessage;
   let id;
   let previousText;
@@ -708,21 +784,33 @@ function selectChannel(route, animatePanel = true) {
     clearTimeout(nextPoll);
     const sequence = ++loadSequence;
     try {
-      const messages = await dataRequest(route, undefined, signal);
+      const [messages, directory] = await Promise.all([dataRequest(route, undefined, signal),
+        channelDirectory(route, signal)]);
       if (signal.aborted || sequence !== loadSequence) return;
-      const latest = messages.at(-1)?.id ?? null;
+      const directoryKey = directory.map(device => device.id).join();
+      if (directoryKey !== lastDirectory) {
+        const open = safetySlot.querySelector('details')?.open;
+        safetySlot.innerHTML = safetyList(directory);
+        if (open) safetySlot.querySelector('details').open = true;
+        lastDirectory = directoryKey;
+      }
+      const opened = await openMessages(route, messages, directory);
+      if (signal.aborted || sequence !== loadSequence) return;
+      shareMissingKeys(route, opened, directory, attempted, signal).catch(() => {});
+      const latest = opened.map(item => `${item.message.id}:${item.state}`).join() || null;
       if (latest === lastMessage) return;
       const initial = lastMessage === undefined;
       const nearEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-      list.innerHTML = messages.length ? messages.map(message => {
+      list.innerHTML = opened.length ? opened.map(({message, state, text}) => {
         const author = message.author ? person(message.author, message.sender) : person(null, message.sender);
         const mine = message.author ? message.author === session.user.email : message.sender === session.workspace;
         const fresh = !initial && !seen.has(message.id);
-        return `<article class="message ${mine ? 'sent' : ''} ${fresh ? 'arrived' : ''}">
+        return `<article class="message ${mine ? 'sent' : ''} ${fresh ? 'arrived' : ''} security-${state}">
           ${avatar(author, 34)}
           <div class="bubble"><header><b>${h(author.name)}</b><span class="from">${h(workspaceName(message.sender))}</span>
-          <time datetime="${h(message.created)}">${dateFormat.format(new Date(message.created))}</time></header>
-          <p>${h(message.message)}</p></div></article>`;
+          <time datetime="${h(message.created)}">${dateFormat.format(new Date(message.created))}</time>
+          ${messageBadges[state]}</header>
+          <p>${h(state in messageBodies ? messageBodies[state] : text)}</p></div></article>`;
       }).join('') : empty('No messages yet', 'Start the conversation below.');
       messages.forEach(message => seen.add(message.id));
       if (initial) enter(list, '.message');
@@ -755,7 +843,11 @@ function selectChannel(route, animatePanel = true) {
     fields.forEach(field => { field.disabled = true; });
     setNotice(notice, '');
     try {
-      await dataRequest(route, {id, message, confirmed}, signal);
+      // Seal on this device for every current device of every channel member, then send only the box.
+      const directory = await channelDirectory(route, signal);
+      const box = await e2e.seal(session.device, {scope: route.scope, level: route.level, id,
+        author: session.user.email, text: message, directory});
+      await dataRequest(route, {id, e2e: box, confirmed}, signal);
       if (signal.aborted) return;
       id = undefined;
       form.reset();
