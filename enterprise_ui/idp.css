@@ -68,6 +68,9 @@ summary { cursor: pointer; font-weight: 650; color: var(--muted); }
 }
 .handoff { text-align: center; }
 .handoff .avatar { width: 64px; height: 64px; font-size: 1.3rem; margin: 0 auto 12px; animation: pulse 1.2s ease infinite; }
+.avatar { overflow: hidden; }
+.avatar img { width: 100%; height: 100%; object-fit: contain; transform: translateY(6%) scale(.92); }
+.fine a { color: inherit; }
 .handoff p { color: var(--muted); }
 .fine { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 18px; }
 

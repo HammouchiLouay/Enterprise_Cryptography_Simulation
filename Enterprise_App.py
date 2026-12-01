@@ -261,6 +261,9 @@ class Enterprise:
         return self.store.change(route.scope, route.level, item, update)
 
 
+ICON_CREDIT = ' Worker icons by <a href="https://icons8.com" target="_blank" rel="noopener">Icons8</a>.'
+
+
 def cookie(name, value, max_age):
     # __Host- cookies must be Secure, host-only and scoped to the whole origin.
     return f'{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}'
@@ -276,7 +279,9 @@ def page(title, body, css='/idp.css', script=None):
 
 def avatar_html(worker):
     hue = sum(worker.email.encode()) * 37 % 360
-    return f'<span class="avatar" style="--hue:{hue}" aria-hidden="true">{html.escape(worker.initials)}</span>'
+    url = worker.profile()['icon']
+    face = f'<img src="{url}" alt="" width="40" height="40">' if url else html.escape(worker.initials)
+    return f'<span class="avatar" style="--hue:{hue}" aria-hidden="true">{face}</span>'
 
 
 def idp_login_page(app, saml_request, request, message='', email='', hint=''):
@@ -310,7 +315,7 @@ def idp_login_page(app, saml_request, request, message='', email='', hint=''):
       <p class="hint">{'Presentation presets are on: pick a worker to sign in.' if passwords else
         'Passwords are printed by <code>Start_Enterprise.bat</code> or <code>--show-accounts</code>.'}</p></details>
   </section>
-  <p class="fine">Fictive organisation for the cryptography lab.</p>
+  <p class="fine">Fictive organisation for the cryptography lab.{ICON_CREDIT if any(w.profile()['icon'] for w in app.idp.workers.values()) else ''}</p>
 </main>'''
     return page(f'{PARTNER_ORGANIZATION} sign-in', body, script='/autopost.js')
 
@@ -407,6 +412,10 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
         if not post and path in ASSETS:
             filename, mime = ASSETS[path]
             self.send_data(200, (UI / filename).read_bytes(), mime)
+            return
+        icon = re.fullmatch(r'/icons/([a-z]+\.[a-z]+)\.png', path)
+        if not post and icon and (UI / 'icons' / f'{icon.group(1)}.png').is_file():
+            self.send_data(200, (UI / 'icons' / f'{icon.group(1)}.png').read_bytes(), 'image/png')
             return
         if path == '/sso/accounts' and not post:
             self.send_json(200, {'organization': ORGANIZATION, 'people': [

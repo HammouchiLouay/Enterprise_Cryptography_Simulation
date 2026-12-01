@@ -140,6 +140,11 @@ def run_hub(args):
     from Hub_Setup import prepare
     from enterprise_client import certificate_spki_pin
     cert, key = prepare(HERE / 'certs' / 'lan')
+    try:
+        from Fetch_Icons import fetch
+        fetch(timeout=5, quiet=True)  # Worker pictures; offline hubs simply keep the initials.
+    except Exception as exc:  # noqa: BLE001 - icons are cosmetic and must never stop the hub
+        print(f'Worker icons unavailable ({exc}); initials are shown instead.')
     pin = certificate_spki_pin(cert)
     command = [sys.executable, str(HERE / 'Enterprise_App.py'), '--host', '0.0.0.0', '--port', str(args.port),
                '--cert', str(cert), '--key-file', str(key), '--advertise']

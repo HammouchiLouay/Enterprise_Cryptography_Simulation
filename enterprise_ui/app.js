@@ -263,6 +263,10 @@ async function loadQuickPick(form) {
   try {
     const {people: list, presets = []} = await request('/sso/accounts');
     if (!box.isConnected) return;
+    if (list.some(item => item.icon)) {
+      content.querySelector('.login-panel').insertAdjacentHTML('beforeend',
+        '<p class="icon-credit">Worker icons by <a href="https://icons8.com" target="_blank" rel="noopener">Icons8</a>.</p>');
+    }
     if (presets.length) {
       showPresets(form, presets);
       box.closest('.quick-pick').hidden = true;

@@ -10,6 +10,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from Enterprise_Store import derive
 
@@ -41,8 +42,16 @@ class Worker:
         return {'email': self.email, 'name': self.name, 'title': self.title,
                 'workspace': self.workspace, 'initials': self.initials,
                 'organization': PARTNER_ORGANIZATION if self.federated else ORGANIZATION,
-                # Slot for a picture from the icon library; the UI shows initials until it is set.
-                'icon': None}
+                # Icons8 picture when Fetch_Icons.py has downloaded it; the UI shows initials otherwise.
+                'icon': icon_url(self)}
+
+
+ICON_DIR = Path(__file__).resolve().with_name('enterprise_ui') / 'icons'
+
+
+def icon_url(worker):
+    handle = worker.email.split('@')[0]
+    return f'/icons/{handle}.png' if (ICON_DIR / f'{handle}.png').is_file() else None
 
 
 def _people(domain, workspace, rows):
