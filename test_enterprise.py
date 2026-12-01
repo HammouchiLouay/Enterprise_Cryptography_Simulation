@@ -247,15 +247,15 @@ class EnterpriseIntegrationTests(unittest.TestCase):
 
         def wrap_assertion(response):
             xml = base64.b64decode(response).decode()
-            assertion = re.search(r'<saml:Assertion.*</saml:Assertion>', xml).group(0)
+            assertion = re.search(r'<saml:Assertion.*</saml:Assertion>', xml, re.S).group(0)
             forged = assertion.replace(PEOPLE['partner'], other)
-            forged = re.sub(r'<ds:Signature>.*</ds:Signature>', '', forged)
+            forged = re.sub(r'<ds:Signature>.*</ds:Signature>', '', forged, flags=re.S)
             forged = re.sub(r'ID="[^"]+"', 'ID="_forged"', forged, count=1)
             return base64.b64encode(xml.replace('</samlp:Response>', forged + '</samlp:Response>').encode()).decode()
 
         def unsign(response):
             xml = base64.b64decode(response).decode()
-            return base64.b64encode(re.sub(r'<ds:Signature>.*</ds:Signature>', '', xml).encode()).decode()
+            return base64.b64encode(re.sub(r'<ds:Signature>.*</ds:Signature>', '', xml, flags=re.S).encode()).decode()
 
         self.assertIn('modified after it was signed', self.saml_login(PEOPLE['partner'], tamper=swap_subject))
         self.assertIn('exactly one assertion', self.saml_login(PEOPLE['partner'], tamper=wrap_assertion))

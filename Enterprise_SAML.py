@@ -4,13 +4,11 @@ Flow: SP-initiated Web Browser SSO. The gateway sends an AuthnRequest with the H
 binding, the Corvane IdP authenticates its own worker and returns a signed Response with the
 HTTP-POST binding to the gateway's Assertion Consumer Service.
 
-Lab simplification: assertions are signed with XML-DSig (enveloped, RSA-SHA256) but are
-canonicalised with C14N 2.0 from the Python standard library instead of Exclusive C14N 1.0,
-so this IdP and SP only interoperate with each other, not with production SAML products.
+Assertions are signed with XML-DSig the way production SAML products do it: enveloped
+signature, Exclusive XML Canonicalization 1.0, RSA-SHA256 and SHA-256, using the signxml
+library. Messages are built and checked with the standard library's ElementTree.
 """
 import base64
-import copy
-import hashlib
 import hmac
 import os
 import re
@@ -23,10 +21,13 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, urlsplit
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from lxml import etree
+from signxml import (CanonicalizationMethod, DigestAlgorithm, SignatureConfiguration, SignatureMethod, XMLSigner,
+                     XMLVerifier)
+from signxml.exceptions import InvalidDigest, InvalidInput, InvalidSignature
 
 SAMLP = 'urn:oasis:names:tc:SAML:2.0:protocol'
 SAML = 'urn:oasis:names:tc:SAML:2.0:assertion'
@@ -34,7 +35,7 @@ DS = 'http://www.w3.org/2000/09/xmldsig#'
 for _prefix, _uri in (('samlp', SAMLP), ('saml', SAML), ('ds', DS)):
     ET.register_namespace(_prefix, _uri)
 
-C14N = 'http://www.w3.org/2010/xml-c14n2'
+EXC_C14N = 'http://www.w3.org/2001/10/xml-exc-c14n#'
 ENVELOPED = 'http://www.w3.org/2000/09/xmldsig#enveloped-signature'
 RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'
 SHA256 = 'http://www.w3.org/2001/04/xmlenc#sha256'
@@ -83,10 +84,11 @@ def b64(data):
     return base64.b64encode(data).decode('ascii')
 
 
-def canonical(element):
-    clone = copy.deepcopy(element)
-    clone.tail = None
-    return ET.canonicalize(ET.tostring(clone, encoding='unicode')).encode('utf-8')
+LXML_PARSER = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+SIGNER_OPTIONS = {'signature_algorithm': SignatureMethod.RSA_SHA256, 'digest_algorithm': DigestAlgorithm.SHA256,
+                  'c14n_algorithm': CanonicalizationMethod.EXCLUSIVE_XML_CANONICALIZATION_1_0}
+VERIFY_CONFIG = SignatureConfiguration(signature_methods=frozenset({SignatureMethod.RSA_SHA256}),
+                                       digest_algorithms=frozenset({DigestAlgorithm.SHA256}))
 
 
 def parse_xml(data):
@@ -213,7 +215,7 @@ class PartnerIdP:
             attribute = ET.SubElement(attributes, tag(SAML, 'Attribute'),
                                       {'Name': name, 'NameFormat': BASIC_ATTRIBUTE})
             ET.SubElement(attribute, tag(SAML, 'AttributeValue')).text = value
-        self.sign(assertion)
+        assertion = self.sign(assertion)
 
         response = ET.Element(tag(SAMLP, 'Response'), {
             'ID': new_id(), 'InResponseTo': request['id'], 'Version': '2.0',
@@ -225,31 +227,20 @@ class PartnerIdP:
         return b64(ET.tostring(response, encoding='unicode').encode('utf-8'))
 
     def sign(self, assertion):
-        digest = hashlib.sha256(canonical(assertion)).digest()
-        signature = ET.Element(tag(DS, 'Signature'))
-        signed_info = ET.SubElement(signature, tag(DS, 'SignedInfo'))
-        ET.SubElement(signed_info, tag(DS, 'CanonicalizationMethod'), {'Algorithm': C14N})
-        ET.SubElement(signed_info, tag(DS, 'SignatureMethod'), {'Algorithm': RSA_SHA256})
-        reference = ET.SubElement(signed_info, tag(DS, 'Reference'), {'URI': '#' + assertion.get('ID')})
-        transforms = ET.SubElement(reference, tag(DS, 'Transforms'))
-        ET.SubElement(transforms, tag(DS, 'Transform'), {'Algorithm': ENVELOPED})
-        ET.SubElement(transforms, tag(DS, 'Transform'), {'Algorithm': C14N})
-        ET.SubElement(reference, tag(DS, 'DigestMethod'), {'Algorithm': SHA256})
-        ET.SubElement(reference, tag(DS, 'DigestValue')).text = b64(digest)
-        value = self.key.sign(canonical(signed_info), padding.PKCS1v15(), hashes.SHA256())
-        ET.SubElement(signature, tag(DS, 'SignatureValue')).text = b64(value)
-        key_info = ET.SubElement(signature, tag(DS, 'KeyInfo'))
-        data = ET.SubElement(key_info, tag(DS, 'X509Data'))
-        ET.SubElement(data, tag(DS, 'X509Certificate')).text = b64(
-            self.certificate.public_bytes(serialization.Encoding.DER))
-        assertion.insert(1, signature)  # After saml:Issuer, as the schema requires.
+        """Return a copy of the assertion with an enveloped XML-DSig signature after its Issuer."""
+        node = etree.fromstring(ET.tostring(assertion), LXML_PARSER)
+        node.insert(1, etree.Element(tag(DS, 'Signature'), {'Id': 'placeholder'}, nsmap={'ds': DS}))
+        signed = XMLSigner(**SIGNER_OPTIONS).sign(
+            node, key=self.key, cert=self.certificate.public_bytes(serialization.Encoding.PEM).decode(),
+            reference_uri=assertion.get('ID'))
+        return ET.fromstring(etree.tostring(signed))
 
 
 class ServiceProvider:
     """Meridian's gateway as a SAML SP. It trusts exactly one IdP signing certificate."""
 
     def __init__(self, idp_certificate):
-        self.idp_key = idp_certificate.public_key()
+        self.idp_certificate = idp_certificate.public_bytes(serialization.Encoding.PEM).decode()
         self.pending = {}
         self.used = {}
         self.lock = threading.Lock()
@@ -310,8 +301,7 @@ class ServiceProvider:
         if (len(assertions) != 1 or len(list(root.iter(tag(SAML, 'Assertion')))) != 1
                 or root.find(f'.//{tag(SAML, "EncryptedAssertion")}') is not None):
             raise SamlError('The SAML response must contain exactly one assertion.')
-        assertion = assertions[0]
-        self.verify_signature(root, assertion)
+        assertion = self.verify_signature(data, root, assertions[0])
 
         now = datetime.now(timezone.utc)
         if assertion.get('Version') != '2.0' or text_of(assertion, tag(SAML, 'Issuer')) != IDP_ENTITY:
@@ -346,14 +336,14 @@ class ServiceProvider:
             self.used[assertion_id] = expiry
         return email
 
-    def verify_signature(self, root, assertion):
+    def verify_signature(self, data, root, assertion):
+        """Check the enveloped signature and return the assertion exactly as it was signed."""
         signatures = list(root.iter(tag(DS, 'Signature')))
         direct = assertion.findall(tag(DS, 'Signature'))
         if len(signatures) != 1 or len(direct) != 1:
             raise SamlError('The assertion must carry exactly one enveloped signature.')
-        signature = direct[0]
-        signed_info = one(signature, tag(DS, 'SignedInfo'))
-        if (one(signed_info, tag(DS, 'CanonicalizationMethod')).get('Algorithm') != C14N
+        signed_info = one(direct[0], tag(DS, 'SignedInfo'))
+        if (one(signed_info, tag(DS, 'CanonicalizationMethod')).get('Algorithm') != EXC_C14N
                 or one(signed_info, tag(DS, 'SignatureMethod')).get('Algorithm') != RSA_SHA256):
             raise SamlError('The assertion uses an unsupported signature algorithm.')
         assertion_id = assertion.get('ID') or ''
@@ -364,20 +354,18 @@ class ServiceProvider:
             raise SamlError('The assertion ID is not unique.')
         transforms = [item.get('Algorithm') for item in
                       one(reference, tag(DS, 'Transforms')).findall(tag(DS, 'Transform'))]
-        if (transforms != [ENVELOPED, C14N]
-                or one(reference, tag(DS, 'DigestMethod')).get('Algorithm') != SHA256):
+        if transforms != [ENVELOPED, EXC_C14N] or one(reference, tag(DS, 'DigestMethod')).get('Algorithm') != SHA256:
             raise SamlError('The assertion uses unsupported signature transforms.')
         try:
-            expected = base64.b64decode(text_of(reference, tag(DS, 'DigestValue')), validate=True)
-            value = base64.b64decode(text_of(signature, tag(DS, 'SignatureValue')), validate=True)
-        except ValueError as exc:
-            raise SamlError('The assertion signature is malformed.') from exc
-        unsigned = copy.deepcopy(assertion)
-        unsigned.remove(unsigned.find(tag(DS, 'Signature')))
-        if not hmac.compare_digest(hashlib.sha256(canonical(unsigned)).digest(), expected):
-            raise SamlError('The assertion was modified after it was signed.')
-        try:
-            # KeyInfo is ignored on purpose: only the certificate from the IdP metadata is trusted.
-            self.idp_key.verify(value, canonical(signed_info), padding.PKCS1v15(), hashes.SHA256())
-        except InvalidSignature as exc:
+            # Only the certificate from the IdP metadata is trusted; KeyInfo in the message is not.
+            verified = XMLVerifier().verify(data, x509_cert=self.idp_certificate, parser=LXML_PARSER,
+                                            expect_config=VERIFY_CONFIG)
+        except InvalidDigest as exc:
+            raise SamlError('The assertion was modified after it was signed.') from exc
+        except (InvalidSignature, InvalidInput) as exc:
             raise SamlError('The assertion signature is not from the trusted identity provider.') from exc
+        # Continue with the signed bytes only, so nothing outside the signature can be swapped in.
+        signed = ET.fromstring(etree.tostring(verified.signed_xml))
+        if signed.tag != tag(SAML, 'Assertion') or signed.get('ID') != assertion_id:
+            raise SamlError('The signature does not cover the assertion.')
+        return signed

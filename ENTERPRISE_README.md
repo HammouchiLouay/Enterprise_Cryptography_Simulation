@@ -55,7 +55,7 @@ All people, companies and data are fictive. Each worker's lab password is derive
 
    It then maps the `NameID` email to a provisioned partner account and starts a single sign-on session.
 
-Simplification: the signature uses C14N 2.0 canonicalisation from the Python standard library, not the Exclusive C14N used by production SAML products. This identity provider and service provider therefore only work with each other. Both run on the same gateway origin under different paths.
+The assertion signature follows the same XML-DSig profile as production SAML products: enveloped signature, Exclusive XML Canonicalization 1.0, RSA-SHA256 and SHA-256, through the `signxml` library. The gateway trusts only the IdP certificate it was configured with and continues with the signed bytes only. Both run on the same gateway origin under different paths for the lab.
 
 **Avatars.** Every worker has an avatar slot, which currently shows their initials. To use pictures later, set `icon` in `Worker.profile()` (`Enterprise_Identity.py`) to an image path served by the gateway. The UI shows the image instead of the initials wherever the avatar appears.
 
