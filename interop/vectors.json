@@ -1,0 +1,127 @@
+{
+  "description": "Shared vectors for the Enterprise Simulator wire protocol (PROTOCOL.md).",
+  "salt_utf8": "enterprise-lab-v1",
+  "key_bytes": {
+    "1": 16,
+    "2": 32,
+    "3": 32
+  },
+  "workspace": "it",
+  "client_private_hex": "1f3c5a7e9b2d4f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8",
+  "server_private_hex": "2a4c6e80a2c4e6081a3c5e7092b4d6f8102a3b4c5d6e7f8091a2b3c4d5e6f708",
+  "client_public_hex": "043ddafed4c71563ecc1a61d26d86ff5f8e4da4d256cb17d253f58360d2c44fba604fa6a5b97514269a1a16f522a128201f7716182bf9d72363faecec8bfb04135",
+  "server_public_hex": "041ea395ab64c91993c4ffb140d6c9bf1c247f77aee05313cddf90f7cdc04b0aec9119ff69008e12b9e0413b087f015bb86c34414f4b893f32e7f39995de211d25",
+  "shared_hex": "91e2324dd6004ddae7bf054e8550f319d6252be47c454a5131b81d92d5851ca7",
+  "session_secret_hex": "ce96d556948fbc07e80c65caa98c95c9b71e758e9f8ff060d3036cd54024f45d",
+  "plaintext_utf8": "{\"id\":\"6f1c2b8e-3d4a-4c5b-9e7f-0a1b2c3d4e5f\",\"message\":\"Grüße from the lab ✓\",\"confirmed\":true}",
+  "envelopes": [
+    {
+      "scope": "chat:it",
+      "level": 1,
+      "direction": "write",
+      "label": "http:write:1:chat:it",
+      "key_hex": "628e01776f642a84e99c39350965d6cf",
+      "nonce_hex": "000000000000000000000000",
+      "box_base64": "AAAAAAAAAAAAAAAA8vdHMug6LeoOJf67awCbdZ9GN/7KvQT2Daw0PwN0kEFdBNKz7WqaTBI64k0bUQktGa3Jm7DkZWwaLUwnz+B7YjOF1v7UQVxkoZUSwt6VBRQTuJ7L2fcBacEgSgNfk28EA0DcPfL9F9FByjSeJK8Lx9079A=="
+    },
+    {
+      "scope": "chat:it",
+      "level": 1,
+      "direction": "read",
+      "label": "http:read:1:chat:it",
+      "key_hex": "5db9e5900570b6fd9033d3c442fb242c",
+      "nonce_hex": "010101010101010101010101",
+      "box_base64": "AQEBAQEBAQEBAQEBS7pfYOVDOcEVE9/FIllECX02xuOjzGf1bzOEDp42OnaksMrBoOZPm5J5CWHeNMvpemMDN2GiRn6VSd9F4b5mDFrJ4UPr0a7GXhRbTgcjioK0oxtPiEUxKTnQsAHJhUqNwWxdKWX7quk84T1hUbj+ebUqrA=="
+    },
+    {
+      "scope": "chat:it",
+      "level": 1,
+      "direction": "ack",
+      "label": "http:ack:1:chat:it",
+      "key_hex": "bf271595c0c2a6db6389a1dfd90a7836",
+      "nonce_hex": "020202020202020202020202",
+      "box_base64": "AgICAgICAgICAgICuH8mPj475zBIz9q/6zNBxL7TzPJhajmQORpl5GaeUHLD9RkG6FKVb5c7sxcLfX0U+Jd72DsxHxj+9Pz5gzp3qwZ8O/soLtzpWfraUI7F2k9yDxIlzBzEb/ZqTtVUsJJj8Ahel9zIXVIU283R9TKx3LLeQg=="
+    },
+    {
+      "scope": "chat:hr:it",
+      "level": 2,
+      "direction": "write",
+      "label": "http:write:2:chat:hr:it",
+      "key_hex": "16ed08660be26d374118c24b4064947b67126b0430333c87e7006acbb2743ba2",
+      "nonce_hex": "030303030303030303030303",
+      "box_base64": "AwMDAwMDAwMDAwMD8DZplfw4GtIaiKwoMyypHAvAjpU+k1PeubIarpL4/xRpknvejUJGsvVGfr5PmszuC6TSiM8JzBWLj94Jz3lnvcHZRZz7r400uL+qBgMqy1OkAzNZuTGQhJ27TGgtl21h8pn+4Cjni5e/7g26Wa3vrbWuyQ=="
+    },
+    {
+      "scope": "chat:hr:it",
+      "level": 2,
+      "direction": "read",
+      "label": "http:read:2:chat:hr:it",
+      "key_hex": "97f032a0d1459f69c849d1ad338c6eec8bb28f34d7fb6520cc429e8eb2fc557d",
+      "nonce_hex": "040404040404040404040404",
+      "box_base64": "BAQEBAQEBAQEBAQE9IewBHMdwd7UHx+hGwLxi0Q9tMJ91HYc9UmJS92lxio3gI3+qb0nUfk64ka/e+Sx/vqRNQz7SOkjqvFVgZAwjAUmsL5u5LvR8jksTJM6d83Zi7tBV1yHiEWnhoZSI1xiZLLylYjTU5A2COVv61YHD/k/IA=="
+    },
+    {
+      "scope": "chat:hr:it",
+      "level": 2,
+      "direction": "ack",
+      "label": "http:ack:2:chat:hr:it",
+      "key_hex": "4751e155cd0cb1d595fa4d3e5cde469652d114157732e07c5a22f895707db641",
+      "nonce_hex": "050505050505050505050505",
+      "box_base64": "BQUFBQUFBQUFBQUF5rjL8G6+7qdvXN8UEt3jIgc9ILr0g74KwRsyHr4M/xhrQp0JLxlioLGKQgdPx/nKPAcVpl+EtvfY/bxXcj6d21iAtx5kK4kVcjEL/gsGYkuhr/jEnj5bddiYO1lFxcvJSZyj8N8UxjAQINNFkR7EqP/JwA=="
+    },
+    {
+      "scope": "chat:it:partner",
+      "level": 3,
+      "direction": "write",
+      "label": "http:write:3:chat:it:partner",
+      "key_hex": "c96f14a2b5b99e8968427cc3ed33d24d93a98e07de5bccf2f2ca1d80fb4b999c",
+      "nonce_hex": "060606060606060606060606",
+      "box_base64": "BgYGBgYGBgYGBgYGVOk4c2aPieA8zheR3ZAOiQMkg+7DV/6408Zzm6jvnvqUdIYOIBYQxq+whu9/2xCUyeKtJeq1V6HnRJTL2KMjDErLc3L/iLasr6+L7RG0ys+YxD/XFbfo2ntyzwx3loPV6sm98oJaSbXl4SGeUkQXT+VDpw=="
+    },
+    {
+      "scope": "chat:it:partner",
+      "level": 3,
+      "direction": "read",
+      "label": "http:read:3:chat:it:partner",
+      "key_hex": "635c5dead4720a9ecb231b8de5daa1903153aef63bb0bb3f7485914a0a83d860",
+      "nonce_hex": "070707070707070707070707",
+      "box_base64": "BwcHBwcHBwcHBwcHnhcYwbAOZTzYIQ2NqHfaEQua3+Ra2ch5H07L5DIoDqZSIJI12JcDeczQpif3LHqA1jBtb3oyPPmUVjeMXR8/KuzmAxOkSOeVWxR/NHh/VHeVEqWFDhYyKKsa3bcV2nOOji2rmq0oqdGkkkHTmxSyi80HMA=="
+    },
+    {
+      "scope": "chat:it:partner",
+      "level": 3,
+      "direction": "ack",
+      "label": "http:ack:3:chat:it:partner",
+      "key_hex": "c92649d2b2aa986fcd4f4dddf106b2cbf5ec7c82ef1746d2edde7086dcc3bd98",
+      "nonce_hex": "080808080808080808080808",
+      "box_base64": "CAgICAgICAgICAgIS27RzpyVlIehytRIVdldFUMA8AVRqoSZTxYb7XS0NOl4i5UzSaYE62TTr6Z7v6XRUHCjZBAKTQm6yf4FAlbLBHa+uHvgief2MDU6xIhK4jUhSSQvEc6mkYORaOeXnvo7F/HY3WLMJDVrT6iX6eN8A4f4fg=="
+    },
+    {
+      "scope": "work:it",
+      "level": 1,
+      "direction": "write",
+      "label": "http:write:1:work:it",
+      "key_hex": "d632c7d5d5543bbb03558b1865bb99c3",
+      "nonce_hex": "090909090909090909090909",
+      "box_base64": "CQkJCQkJCQkJCQkJ5OeE53LJ+I887szzIBw7OI63YeR324jtVFQGsGkEQEYDINLtbzYWTuqf1hvj75BaMQBDR1j2N1NZg82A9MmxwcvhHk1KR+lqKsUr7BJ2wiMJbz5NClqHroGBorVlsjgI3rnEEU3DM5cXgnmcrQ8FX5q8zQ=="
+    },
+    {
+      "scope": "work:it",
+      "level": 1,
+      "direction": "read",
+      "label": "http:read:1:work:it",
+      "key_hex": "6761f7ebd2687937d0334f84dfcfa898",
+      "nonce_hex": "0a0a0a0a0a0a0a0a0a0a0a0a",
+      "box_base64": "CgoKCgoKCgoKCgoKQT9boO3R/1pdrmvefUxbQwY+Ns4nuhjVshjCtfiptbdUmiv7e2D30OIHi9dpXH/+mSkuA3uRY1+vPnX3BHwjrlf6XzncySaNE9tBxd+/JxIZ0lqI3oCPTCvXDJx0br40I/cY154AVx3hpwA/a8XihSRPPA=="
+    },
+    {
+      "scope": "work:it",
+      "level": 1,
+      "direction": "ack",
+      "label": "http:ack:1:work:it",
+      "key_hex": "1128c718ced8bdd80e41fe1d4b77fc11",
+      "nonce_hex": "0b0b0b0b0b0b0b0b0b0b0b0b",
+      "box_base64": "CwsLCwsLCwsLCwsL5m1nmaFeZRm7JkAJwVZ6QuS7JZcaCiWjp1CxzP9f0/946scOl2BAcd8GG8npRoz4GAhs2A5o05e2W/oYsUstotUcQKyiYR0c6582qUSZraWvxBqZR6F1I6qRwCyfln+b3Rgm5mV3tlSx48FMbujpvavh3g=="
+    }
+  ]
+}

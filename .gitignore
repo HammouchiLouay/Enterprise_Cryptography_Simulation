@@ -7,3 +7,11 @@ enterprise-secrets/
 .idea/workspace.xml
 .idea/shelf/
 *.sqlite3
+.venv-client/
+interop/build/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.apk

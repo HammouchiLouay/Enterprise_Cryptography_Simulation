@@ -1,0 +1,162 @@
+"""Headless secure-chat client for Raspberry Pi OS (works on any OS with Python 3.10+).
+
+Connects to an Enterprise Simulator hub on the LAN, signs in as a fictive worker and chats on
+the same encrypted channels as the browser and the Android app.
+
+  python3 Pi_Client.py --hub 192.168.1.20 --pin AB:CD:... --email priya.raman@meridian-dynamics.example
+  python3 Pi_Client.py --hub 192.168.1.20 --cert hub.crt --partner --email lea.fischer@corvane-logistics.example
+
+Commands inside the chat: /channels, /join <number>, /who, /quit. Anything else is sent.
+"""
+import argparse
+import getpass
+import sys
+import threading
+from datetime import datetime
+
+from enterprise_client import (LEVEL_NAMES, HubClient, HubError, certificate_fingerprint, normalize_pin,
+                               pretty_pin)
+
+NAMES = {'it': 'IT', 'hr': 'HR', 'sales': 'Sales', 'partner': 'Corvane Logistics'}
+POLL_SECONDS = 3
+
+
+def channel_name(client, route):
+    if route['level'] == 1:
+        return f'Inside {NAMES[route["peer"]]}'
+    return NAMES[route['peer']]
+
+
+class Chat:
+    def __init__(self, client, out=print):
+        self.client = client
+        self.out = out
+        self.route = client.chat_routes[0]
+        self.seen = set()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+
+    def author(self, message):
+        person = self.client.person(message.get('author', ''))
+        return person['name'] if person else NAMES.get(message['sender'], message['sender'])
+
+    def show(self, messages, announce=False):
+        for message in messages:
+            if message['id'] in self.seen:
+                continue
+            self.seen.add(message['id'])
+            when = datetime.fromisoformat(message['created']).astimezone().strftime('%d %b %H:%M')
+            marker = '>' if message.get('author') == self.client.session['user']['email'] else ' '
+            self.out(f'{marker} [{when}] {self.author(message)}: {message["message"]}')
+        if announce:
+            self.out('')
+
+    def join(self, route):
+        with self.lock:
+            self.route = route
+            self.seen = set()
+            self.out(f'\n=== {channel_name(self.client, route)} · {LEVEL_NAMES[route["level"]]} ===')
+            self.show(self.client.read(route)[-15:], announce=True)
+
+    def poll(self):
+        while not self.stop.wait(POLL_SECONDS):
+            try:
+                with self.lock:
+                    self.show(self.client.read(self.route))
+            except HubError as exc:
+                self.out(f'! {exc}')
+                if exc.status == 401:
+                    self.stop.set()
+            except OSError as exc:
+                self.out(f'! Connection problem: {exc}')
+
+    def channels(self):
+        for number, route in enumerate(self.client.chat_routes, 1):
+            current = '*' if route['scope'] == self.route['scope'] else ' '
+            self.out(f' {current}{number}. {channel_name(self.client, route):<20} {LEVEL_NAMES[route["level"]]}')
+
+    def send(self, text, ask=input):
+        route = self.route
+        confirmed = False
+        if route['level'] == 3 and self.client.session['workspace'] != 'partner':
+            confirmed = ask('This message will leave the enterprise. Send it? [y/N] ').strip().lower() == 'y'
+            if not confirmed:
+                self.out('Not sent.')
+                return
+        sent = self.client.send(route, text, confirmed)
+        with self.lock:
+            if route is self.route:
+                self.show([sent])
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Secure chat client for the Enterprise Simulator hub.')
+    parser.add_argument('--hub', required=True, help='Hub address, e.g. 192.168.1.20 or pi-lab.local:55443')
+    pin = parser.add_mutually_exclusive_group(required=True)
+    pin.add_argument('--pin', help='SHA-256 fingerprint of the hub certificate (printed by the hub at start).')
+    pin.add_argument('--cert', help='Copy of the hub certificate (server.crt) to pin.')
+    parser.add_argument('--email', required=True)
+    parser.add_argument('--partner', action='store_true', help='Sign in through the Corvane SAML 2.0 IdP.')
+    args = parser.parse_args()
+
+    host, _, port = args.hub.partition(':')
+    try:
+        fingerprint = normalize_pin(args.pin) if args.pin else certificate_fingerprint(args.cert)
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f'{exc}\n')
+    client = HubClient(host, port or 55443, fingerprint)
+    password = getpass.getpass(f'Password for {args.email}: ')
+    try:
+        session = (client.login_partner if args.partner else client.login)(args.email.strip().lower(), password)
+    except (HubError, OSError) as exc:
+        parser.exit(1, f'Sign-in failed: {exc}\n')
+    user = session['user']
+    method = 'SAML 2.0 via Corvane Logistics' if session['method'] == 'saml' else 'Meridian SSO'
+    print(f'Signed in as {user["name"]} ({user["title"]}, {NAMES[session["workspace"]]}) · {method}')
+    print(f'Hub certificate pinned: {pretty_pin(fingerprint)[:23]}… · TLS 1.3 · ECDH P-256 session key')
+
+    chat = Chat(client)
+    chat.channels()
+    chat.join(chat.route)
+    threading.Thread(target=chat.poll, daemon=True).start()
+    print('Type a message and press Enter. Commands: /channels /join <n> /who /quit')
+    try:
+        while not chat.stop.is_set():
+            line = input().strip()
+            if not line:
+                continue
+            if line in ('/quit', '/exit'):
+                break
+            if line == '/channels':
+                chat.channels()
+            elif line.startswith('/join'):
+                try:
+                    chat.join(client.chat_routes[int(line.split()[1]) - 1])
+                except (IndexError, ValueError):
+                    print('Use /join <number> from /channels.')
+            elif line == '/who':
+                peers = {session['workspace'], chat.route['peer']}
+                for person in client.session['people']:
+                    if person['workspace'] in peers:
+                        print(f'  {person["initials"]:<3} {person["name"]:<20} {person["title"]}')
+            elif line.startswith('/'):
+                print('Unknown command.')
+            else:
+                try:
+                    chat.send(line)
+                except HubError as exc:
+                    print(f'! {exc}')
+    except (EOFError, KeyboardInterrupt):
+        pass
+    finally:
+        chat.stop.set()
+        try:
+            client.logout()
+        except (HubError, OSError):
+            pass
+        print('Signed out.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

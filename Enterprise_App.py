@@ -22,6 +22,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from enterprise_client import certificate_fingerprint, pretty_pin
 from Enterprise_Identity import (BY_EMAIL, ORGANIZATION, PARTNER_ORGANIZATION, WORKERS,
                                  SingleSignOn, lab_password)
 from Enterprise_SAML import ACS_PATH, IDP_PATH, PartnerIdP, SamlError, ServiceProvider, load_signing_key
@@ -574,9 +575,10 @@ def main():
             print_accounts(app)
             return
         context = tls_server_context(args.cert, args.key_file)
+        pin = pretty_pin(certificate_fingerprint(args.cert))
         with EnterpriseServer((args.host, args.port), app, context) as server:
-            print(f'Enterprise simulator listening on {args.host}:{server.server_port} (TLS 1.3)',
-                  flush=True)
+            print(f'Enterprise simulator listening on {args.host}:{server.server_port} (TLS 1.3)')
+            print(f'Certificate SHA-256 fingerprint for Pi and Android clients: {pin}', flush=True)
             server.serve_forever()
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(1, f'{exc}\n')
