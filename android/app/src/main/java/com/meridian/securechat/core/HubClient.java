@@ -296,9 +296,13 @@ public final class HubClient {
             Map<String, Object> route = Json.object(item);
             if (route.get("peer") != null) routes.add(route);
         }
-        Collections.sort(routes, (a, b) -> {
-            int level = Integer.compare(Json.integer(a, "level"), Json.integer(b, "level"));
-            return level != 0 ? level : Json.string(a, "scope").compareTo(Json.string(b, "scope"));
+        // Anonymous class rather than a lambda: keeps the bytecode dexable by the plain dx tool too.
+        Collections.sort(routes, new java.util.Comparator<Map<String, Object>>() {
+            @Override
+            public int compare(Map<String, Object> a, Map<String, Object> b) {
+                int level = Integer.compare(Json.integer(a, "level"), Json.integer(b, "level"));
+                return level != 0 ? level : Json.string(a, "scope").compareTo(Json.string(b, "scope"));
+            }
         });
         return routes;
     }
