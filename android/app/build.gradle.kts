@@ -11,9 +11,10 @@ android {
         applicationId = "com.meridian.securechat"
         // API 29 (Android 10) is the first release with TLS 1.3 enabled in the platform stack.
         minSdk = 29
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        // 34 keeps the classic (non edge-to-edge) window on Android 15.
+        targetSdk = 34
+        versionCode = 2
+        versionName = "2.0"
     }
 
     buildTypes {

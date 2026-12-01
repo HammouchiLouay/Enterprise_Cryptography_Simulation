@@ -1,14 +1,14 @@
 # Enterprise Simulator wire protocol
 
-Every client speaks this protocol: the PC browser (`enterprise_ui/`), the Raspberry Pi terminal client (`Pi_Client.py`, `enterprise_client.py`) and the Android app (`android/`). All of them connect to one hub that runs `Enterprise_App.py`. The hub can be the PC or a Raspberry Pi. Because every client uses the same keys, labels and envelopes, a message written on one device can be read on any other.
+Every client speaks this protocol: the workspace app (`enterprise_ui/`, opened by `Meridian_App.py` on PC and Pi and by the Android app in `android/`) and the terminal client (`Pi_Client.py`, `enterprise_client.py`). All of them connect to one hub that runs `Enterprise_App.py`. The hub can be the PC or a Raspberry Pi. Because every client uses the same keys, labels and envelopes, a message written on one device can be read on any other.
 
-`interop/vectors.json` holds fixed inputs with the outputs each implementation must reproduce. `test_interop.py` checks the Python and Java code against those vectors and against a live hub.
+`interop/vectors.json` holds fixed inputs with the outputs each implementation must reproduce. `test_interop.py` checks the Python client against those vectors and against a live hub.
 
 ## 1. Transport
 
 - HTTPS over TLS 1.3 only. The hub refuses older versions.
-- Native clients pin the hub's leaf certificate by its SHA-256 fingerprint. The hub prints the fingerprint when it starts (`Hub_Setup.py` also prints it). A client compares the fingerprint after the handshake and before it sends a single request byte, and closes the connection if it does not match.
-- Browsers instead trust the certificate through the operating system, which means importing it once.
+- Clients pin the hub by its **key pin**: base64 SHA-256 of the certificate's SubjectPublicKeyInfo (the format of Chromium's `--ignore-certificate-errors-spki-list`). The hub prints it when it starts. The key survives certificate renewal, so the pin stays the same. Clients check it after the handshake and before sending a request byte. The terminal client also still accepts a hex SHA-256 certificate fingerprint.
+- Discovery: the hub announces `_meridian-hub._tcp.local.` over mDNS / DNS-SD, with host `meridian-hub.local` and TXT keys `pin`, `v=1`, `machine`, `org`, `path`. The announcement is unauthenticated, so clients remember the pin per hub (trust on first use) and refuse a hub whose pin changes.
 - Port 55443 by default.
 
 ## 2. Sign-in

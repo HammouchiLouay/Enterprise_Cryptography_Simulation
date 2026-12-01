@@ -38,8 +38,10 @@ export const metric = (label,value,glyph,desc) => `<article class="metric"><div 
 export const sectionHead = (title,desc,action='') => `<header class="panel-heading"><div><h2>${title}</h2>${desc ? `<p>${desc}</p>` : ''}</div>${action}</header>`;
 export function table(headers,rows,{numeric=[],footer,label,rowLabels=false}={}) {
   const alignment = index => numeric.includes(index) ? ' class="numeric"' : '';
+  // data-label lets narrow screens show each row as a card with the column name beside each value.
+  const labelFor = i => headers[i] ? ` data-label="${escapeHtml(String(headers[i]).replace(/<[^>]*>/g,''))}"` : '';
   const body = rows.map(row=>`<tr>${row.map((cell,i)=>rowLabels && i===0
-    ? `<th scope="row">${cell}</th>` : `<td${alignment(i)}>${cell}</td>`).join('')}</tr>`).join('');
+    ? `<th scope="row">${cell}</th>` : `<td${alignment(i)}${labelFor(i)}>${cell}</td>`).join('')}</tr>`).join('');
   const total = footer ? `<tfoot><tr>${footer.map((cell,i)=>i===0
     ? `<th scope="row">${cell}</th>` : `<td${alignment(i)}>${cell}</td>`).join('')}</tr></tfoot>` : '';
   return `<div class="table-scroll"${label ? ` role="region" aria-label="${escapeHtml(label)}" tabindex="0"` : ''}><table>

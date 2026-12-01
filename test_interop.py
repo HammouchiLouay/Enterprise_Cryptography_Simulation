@@ -1,15 +1,13 @@
-"""Prove the browser, Raspberry Pi (Python) and Android (Java) clients interoperate through one hub.
+"""Prove the clients interoperate through one hub, and that hub pinning, discovery and presets work.
 
-1. Every implementation reproduces interop/vectors.json (ECDH, HKDF, labels, AES-GCM envelopes).
-2. Live: Pi clients and the Android Java core sign in to a real TLS 1.3 hub (SSO and SAML), and
-   messages written by one are read by the others on Level 1, 2 and 3 routes.
-The Java parts run when a JDK (javac) is installed and are skipped otherwise.
+1. The Python client reproduces interop/vectors.json (ECDH, HKDF, labels, AES-GCM envelopes), the
+   same values the browser workspace (envelopes.js) uses on PC, Pi and Android.
+2. Live: terminal clients sign in to a real TLS 1.3 hub (SSO and SAML), pinned by the hub's public
+   key, and messages written by one are read by the others on Level 1, 2 and 3 routes.
 """
 import base64
 import json
 import secrets
-import shutil
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -26,8 +24,6 @@ from Pi_Client import Chat
 
 ROOT = Path(__file__).resolve().parent
 VECTORS = ROOT / 'interop' / 'vectors.json'
-JAVA_CORE = ROOT / 'android' / 'app' / 'src' / 'main' / 'java' / 'com' / 'meridian' / 'securechat' / 'core'
-JAVA_TOOLS = ROOT / 'interop' / 'java'
 PEOPLE = {'it': 'tomas.herrera@meridian-dynamics.example', 'hr': 'aisha.rahman@meridian-dynamics.example',
           'sales': 'camille.dubois@meridian-dynamics.example',
           'partner': 'omar.haddad@corvane-logistics.example'}
@@ -65,28 +61,6 @@ class VectorTests(unittest.TestCase):
                 self.assertEqual(Enterprise_Store.unseal(secret, e['label'], e['level'], box),
                                  json.loads(v['plaintext_utf8']))
 
-    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'A JDK is needed for the Java checks')
-    def test_android_java_core_matches_vectors(self):
-        build = JavaBuild.get()
-        output = subprocess.run(['java', '-cp', str(build), 'VectorCheck', str(VECTORS)],
-                                capture_output=True, text=True, timeout=60)
-        self.assertEqual(output.returncode, 0, output.stderr)
-        self.assertIn(f'VECTORS OK {len(self.v["envelopes"])}', output.stdout)
-
-
-class JavaBuild:
-    folder = None
-
-    @classmethod
-    def get(cls):
-        if cls.folder is None:
-            cls.folder = Path(tempfile.mkdtemp(prefix='interop-java-'))
-            sources = [str(path) for path in [*JAVA_CORE.glob('*.java'), *JAVA_TOOLS.glob('*.java')]]
-            result = subprocess.run(['javac', '--release', '11', '-d', str(cls.folder), *sources],
-                                    capture_output=True, text=True, timeout=180)
-            if result.returncode != 0:
-                raise AssertionError(result.stderr)
-        return cls.folder
 
 
 class LiveInteropTests(unittest.TestCase):
@@ -94,7 +68,8 @@ class LiveInteropTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cert, key = create_certificate(cls.temp.name)
-        cls.pin = client_lib.certificate_fingerprint(cert)
+        cls.cert = cert
+        cls.pin = client_lib.certificate_spki_pin(cert)
         cls.app = Enterprise(Path(cls.temp.name) / 'lab.sqlite3', secrets.token_bytes(32))
         cls.passwords = {worker.email: password for worker, password in cls.app.accounts()}
         cls.server = EnterpriseServer(('127.0.0.1', 0), cls.app, tls_server_context(cert, key))
@@ -120,10 +95,14 @@ class LiveInteropTests(unittest.TestCase):
         return next(route for route in client.chat_routes if route['scope'] == scope)
 
     def test_pin_and_tls13_are_enforced(self):
-        wrong = 'ab' * 32
-        client = client_lib.HubClient('127.0.0.1', self.server.server_port, wrong)
-        with self.assertRaises(client_lib.PinError):
-            client.login(PEOPLE['it'], self.passwords[PEOPLE['it']])
+        self.assertTrue(self.pin.endswith('=') and len(self.pin) == 44)
+        for wrong in ('ab' * 32, base64.b64encode(bytes(32)).decode()):
+            client = client_lib.HubClient('127.0.0.1', self.server.server_port, wrong)
+            with self.assertRaises(client_lib.PinError):
+                client.login(PEOPLE['it'], self.passwords[PEOPLE['it']])
+        # The older certificate-fingerprint pin still works.
+        legacy = client_lib.HubClient('127.0.0.1', self.server.server_port, client_lib.certificate_fingerprint(self.cert))
+        legacy.login(PEOPLE['it'], self.passwords[PEOPLE['it']])
         with self.assertRaises(client_lib.HubError):
             self.pi('it').login(PEOPLE['it'], 'not-the-password')
 
@@ -157,39 +136,6 @@ class LiveInteropTests(unittest.TestCase):
         self.assertEqual(lines[-1], 'Not sent.')
         chat.send('Confirmed delivery to Corvane', ask=lambda prompt: 'y')
         self.assertIn('Camille Dubois: Confirmed delivery to Corvane', lines[-1])
-
-    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'A JDK is needed for the Java checks')
-    def test_android_core_chats_with_pi_clients(self):
-        build = JavaBuild.get()
-
-        def java(mode, workspace, scope, message):
-            email = PEOPLE[workspace]
-            result = subprocess.run(['java', '-cp', str(build), 'LiveCheck', '127.0.0.1', str(self.server.server_port),
-                                     self.pin, mode, email, self.passwords[email], scope,
-                                     message if message == '-' else base64.b64encode(message.encode()).decode()],
-                                    capture_output=True, text=True, encoding='utf-8', timeout=60)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
-
-        # Android (Sales, SSO) -> Pi (IT): Level 2.
-        text = f'Android to Pi {secrets.token_hex(3)} ✓'
-        out = java('sso', 'sales', 'chat:it:sales', text)
-        self.assertEqual((out['workspace'], out['level'], out['sent']['message']), ('sales', 2, text))
-        it = self.pi('it')
-        self.assertIn(text, [m['message'] for m in it.read(self.route(it, 'chat:it:sales'))])
-
-        # Pi (IT) -> Android (Corvane, SAML): Level 3.
-        reply = f'Pi to Android partner {secrets.token_hex(3)}'
-        it.send(self.route(it, 'chat:it:partner'), reply, confirmed=True)
-        out = java('saml', 'partner', 'chat:it:partner', '-')
-        self.assertEqual((out['workspace'], out['method'], out['level']), ('partner', 'saml', 3))
-        self.assertIn(reply, [m['message'] for m in out['messages']])
-
-        # Android (IT) on Level 1, read by the hub-side store as well.
-        out = java('sso', 'it', 'chat:it', 'Android level 1 note')
-        self.assertEqual(out['level'], 1)
-        self.assertIn('Android level 1 note', [m['message'] for m in self.app.read(
-            next(r for r in __import__('Enterprise_App').routes_for('it') if r.scope == 'chat:it'))])
 
 
 if __name__ == '__main__':

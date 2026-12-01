@@ -1,31 +1,16 @@
-# Meridian Secure Chat (Android)
+# Meridian Workspace (Android)
 
-This native Android client signs in to an Enterprise Simulator hub over TLS 1.3, using the same protocol as the PC browser and the Raspberry Pi client. See [PROTOCOL.md](../PROTOCOL.md) for the protocol.
+Ready-to-install build: `MeridianWorkspace.apk` (Android 10 or newer). Open it on the phone and allow installing from that source when Android asks.
 
-| Part | Where | What it does |
-| --- | --- | --- |
-| Protocol core (Java, no dependencies) | `app/src/main/java/com/meridian/securechat/core/` | Implements the protocol. `Crypto` does ECDH P-256 through `java.security`, HKDF-SHA256 over `HmacSHA256`, and AES-GCM through `javax.crypto`. `HubClient` handles TLS 1.3 with a SHA-256 pin of the hub certificate, Meridian SSO and Corvane SAML sign-in, and the envelopes. |
-| UI (Kotlin) | `app/src/main/java/com/meridian/securechat/MainActivity.kt` | Shows the sign-in screen, a channel picker with each route's level and cipher, chat bubbles with initials avatars, and the Level 3 egress confirmation. It refreshes every 3 seconds. |
+The app is the same workspace as on the PC and the Raspberry Pi. The hub serves the interface over TLS 1.3. It runs in a WebView with the identical screens, presets, animations and in-browser encryption: ECDH P-256 session key, and AES-128/256-GCM per trust level through WebCrypto. The native part, `MainActivity.kt`, adds what a phone needs:
 
-The protocol core is the same code that `test_interop.py` compiles with a desktop JDK. That test checks it against `interop/vectors.json` and chats through a live hub with the Python clients.
+- **Hub discovery:** it listens for the hub's DNS-SD announcement (`_meridian-hub._tcp`) on Wi-Fi and lists the hub. One tap connects. **Enter an address instead** covers networks that block multicast.
+- **Pinning:** the hub's self-signed certificate is accepted only if its public key matches the announced key pin (SHA-256 of the SubjectPublicKeyInfo). The app refuses every other certificate and all plain HTTP.
+- **Trust on first use:** the first time, the app shows the pin to compare with the hub's console. Afterwards it reconnects without asking. It warns and refuses if that hub ever presents a different key.
 
 ## Build
 
-Requirements: Android Studio (Ladybug or newer), or the Android SDK with Gradle 8.9 or newer. The phone needs Android 10 or newer (API 29), the first release with TLS 1.3 in the platform.
+- **Android Studio:** open this folder, then choose **Build → Build APK(s)**.
+- **Linux without the SDK:** run `android/build_apk_cli.sh <keystore.p12> <password>`. It uses aapt, dx, zipalign and apksigner from the distribution packages. This is how `MeridianWorkspace.apk` was built.
 
-1. In Android Studio, open the `android/` folder (**File → Open**). Let it sync. It downloads Gradle and the Android Gradle Plugin the first time.
-2. Choose **Build → Build App Bundle(s) / APK(s) → Build APK(s)**. The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
-3. Install it on the phone over USB with the Run button. Alternatively, use `adb install app-debug.apk`.
-
-The repository does not include the `gradlew` wrapper script. Android Studio does not need it. To build from a terminal, run `gradle wrapper` once in `android/`.
-
-## Use
-
-1. Start a hub on the LAN: `Start_Enterprise_Hub.bat` on the PC, or `./start_pi_hub.sh` on the Raspberry Pi. It prints the hub addresses and the certificate fingerprint.
-2. On the phone, enter:
-   - the hub address, for example `192.168.1.20:55443`
-   - the fingerprint, for example `AB:CD:…` (copy all 64 hex digits)
-   - a worker's email and lab password
-3. Corvane Logistics staff tick **I work for Corvane Logistics**. The app then runs the SAML 2.0 flow against the Corvane identity provider instead of Meridian SSO.
-
-The app trusts only the pinned certificate, so it needs no certificate import on the phone. It refuses anything other than TLS 1.3 and allows no plain HTTP.
+Sign every version with the same key, so that an update installs over the previous version.

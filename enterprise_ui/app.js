@@ -200,6 +200,7 @@ function showLogin(message = '') {
     <section class="panel login-panel" aria-labelledby="sign-in">
       <p class="eyebrow">Meridian SSO</p>
       <h2 id="sign-in">Sign in to your workspace</h2>
+      <section class="presets" aria-label="Presentation presets" hidden></section>
       <form id="login-form">
         <label class="entry-field">Work email
           <input name="email" type="email" required autocomplete="username" spellcheck="false"
@@ -260,8 +261,13 @@ function showLogin(message = '') {
 async function loadQuickPick(form) {
   const box = content.querySelector('.quick-people');
   try {
-    const {people: list} = await request('/sso/accounts');
+    const {people: list, presets = []} = await request('/sso/accounts');
     if (!box.isConnected) return;
+    if (presets.length) {
+      showPresets(form, presets);
+      box.closest('.quick-pick').hidden = true;
+      return;
+    }
     box.innerHTML = ['it', 'hr', 'sales'].map(workspace => `<div class="quick-group">
       <small>${departments[workspace].name}</small>
       <div>${list.filter(item => item.workspace === workspace).map(item => `<button type="button" class="quick-person"
@@ -276,6 +282,74 @@ async function loadQuickPick(form) {
     });
   } catch {
     box.innerHTML = '<span class="muted">The directory is unavailable.</span>';
+  }
+}
+
+/* ---------- Presentation presets ----------
+   Shown only when the hub runs with --presets. One tap signs in as that worker: Meridian staff through
+   the normal SSO form (the fields fill in visibly), Corvane staff through the full SAML 2.0 round trip. */
+
+let presetTab = 'hr';
+
+function showPresets(form, presets) {
+  const panel = content.querySelector('.presets');
+  const tabs = ['it', 'hr', 'sales', 'partner'];
+  if (!tabs.includes(presetTab)) presetTab = 'hr';
+  panel.innerHTML = `<div class="presets-head"><p class="eyebrow">Presentation presets</p>
+      <small>One tap signs in · demo mode</small></div>
+    <div class="preset-tabs" role="tablist">${tabs.map(workspace => `<button type="button" role="tab"
+      data-tab="${workspace}" aria-selected="${workspace === presetTab}">${workspace === 'partner'
+        ? 'Corvane' : departments[workspace].name}</button>`).join('')}<span class="preset-indicator" aria-hidden="true"></span></div>
+    <div class="preset-list" role="tabpanel"></div>
+    <div class="divider"><span>or sign in by hand</span></div>`;
+  panel.hidden = false;
+  const list = panel.querySelector('.preset-list');
+  const indicator = panel.querySelector('.preset-indicator');
+  const render = () => {
+    const selected = panel.querySelector(`[data-tab="${presetTab}"]`);
+    panel.querySelectorAll('[role=tab]').forEach(tab => tab.setAttribute('aria-selected', tab === selected));
+    indicator.style.width = `${selected.offsetWidth}px`;
+    indicator.style.transform = `translateX(${selected.offsetLeft}px)`;
+    list.innerHTML = presets.filter(item => item.workspace === presetTab).map(item => `<button type="button"
+      class="preset" data-email="${h(item.email)}">${avatar(item, 38)}<span><b>${h(item.name)}</b>
+      <small>${h(item.title)}</small></span><span class="preset-go">${item.federated ? 'SAML' : 'SSO'} ${icon('arrow', 15)}</span></button>`).join('');
+    enter(list);
+  };
+  panel.querySelector('.preset-tabs').addEventListener('click', event => {
+    const tab = event.target.closest('[data-tab]');
+    if (!tab || tab.dataset.tab === presetTab) return;
+    presetTab = tab.dataset.tab;
+    render();
+  });
+  list.addEventListener('click', async event => {
+    const button = event.target.closest('[data-email]');
+    if (!button || panel.classList.contains('busy')) return;
+    const preset = presets.find(item => item.email === button.dataset.email);
+    panel.classList.add('busy');
+    button.classList.add('chosen');
+    if (preset.federated) {
+      location.assign(`/saml/login?hint=${encodeURIComponent(preset.email)}`);
+      return;
+    }
+    await typeInto(form.elements.namedItem('email'), preset.email);
+    await typeInto(form.elements.namedItem('password'), preset.password);
+    form.requestSubmit();
+    panel.classList.remove('busy');
+    button.classList.remove('chosen');
+  });
+  requestAnimationFrame(render);
+}
+
+async function typeInto(field, text) {
+  field.focus();
+  if (!animate()) {
+    field.value = text;
+    return;
+  }
+  const steps = 14;
+  for (let index = 1; index <= steps; index += 1) {
+    field.value = text.slice(0, Math.ceil(text.length * index / steps));
+    await new Promise(resolve => setTimeout(resolve, 16));
   }
 }
 

@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
-def create_certificate(folder='certs', force=False, dns_names=(), ip_addresses=()):
+def create_certificate(folder='certs', force=False, dns_names=(), ip_addresses=(), private_key=None, days=30):
     subject_alternatives = [
         x509.DNSName('localhost'),
         x509.IPAddress(ipaddress.ip_address('127.0.0.1')),
@@ -29,7 +29,8 @@ def create_certificate(folder='certs', force=False, dns_names=(), ip_addresses=(
     if (cert_path.exists() or key_path.exists()) and not force:
         raise FileExistsError('Certificate/key already exists; use --force to replace both.')
 
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # Reusing the key keeps the hub's public-key pin unchanged when the certificate is renewed.
+    private_key = private_key or rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'localhost')])
     now = datetime.now(timezone.utc)
     certificate = (
@@ -39,7 +40,7 @@ def create_certificate(folder='certs', force=False, dns_names=(), ip_addresses=(
         .public_key(private_key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=5))
-        .not_valid_after(now + timedelta(days=30))
+        .not_valid_after(now + timedelta(days=days))
         .add_extension(x509.SubjectAlternativeName(subject_alternatives), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)

@@ -1,410 +1,460 @@
 package com.meridian.securechat
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.http.SslError
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.inputmethod.EditorInfo
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
-import android.widget.Toast
-import com.meridian.securechat.core.HubClient
-import com.meridian.securechat.core.Json
-import java.time.OffsetDateTime
-import java.time.format.DateTimeFormatter
-import java.time.ZoneId
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.security.MessageDigest
 
 /**
- * Meridian Secure Chat for Android: signs in to an Enterprise Simulator hub on the LAN and chats on
- * the same encrypted routes as the PC browser and the Raspberry Pi client (see PROTOCOL.md).
- * All network and crypto work runs on one background thread; the UI is built in code.
+ * Meridian Secure Workspace for Android.
+ *
+ * The workspace itself is the same web interface the PC and the Raspberry Pi open, served by the hub
+ * over TLS 1.3, so screens, presets, animations and the in-browser encryption (ECDH P-256 session key,
+ * AES-128/256-GCM per trust level via WebCrypto) are identical on all three platforms.
+ *
+ * This shell adds what a phone needs around it:
+ *  - finds the hub on the Wi-Fi network by DNS-SD (_meridian-hub._tcp), no address typing;
+ *  - pins the hub by the SHA-256 of its public key: only a certificate with exactly that key is accepted;
+ *  - remembers each hub's key (trust on first use) and refuses a hub whose key changed.
  */
 class MainActivity : Activity() {
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor()
-    private val main = Handler(Looper.getMainLooper())
-    private var client: HubClient? = null
-    private var routes: List<Map<String, Any?>> = emptyList()
-    private var current: Map<String, Any?>? = null
-    private var lastShown: String? = null
-    private var messageList: LinearLayout? = null
-    private var messageScroll: ScrollView? = null
-    private var statusLine: TextView? = null
+    private data class Hub(val name: String, val address: String, val port: Int, val pin: String)
 
-    private val poll = object : Runnable {
-        override fun run() {
-            refresh()
-            main.postDelayed(this, POLL_MILLIS)
-        }
-    }
+    private val ui = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("hubs", Context.MODE_PRIVATE) }
+    private lateinit var root: FrameLayout
+    private lateinit var web: WebView
+    private lateinit var connect: LinearLayout
+    private lateinit var status: TextView
+    private lateinit var spinner: ProgressBar
+    private lateinit var hubList: LinearLayout
+    private lateinit var manual: LinearLayout
+
+    private var nsd: NsdManager? = null
+    private var discovery: NsdManager.DiscoveryListener? = null
+    private var multicast: WifiManager.MulticastLock? = null
+    private val found = LinkedHashMap<String, Hub>()
+    private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private var resolving = false
+
+    private var current: Hub? = null
+    private var shown = false
+
+    // ---------- Lifecycle ----------
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        showLogin(null)
+        window.statusBarColor = BRAND_DARK
+        window.navigationBarColor = BRAND_DARK
+        root = FrameLayout(this).apply { fitsSystemWindows = true; setBackgroundColor(PAPER) }
+        web = buildWebView()
+        connect = buildConnectScreen()
+        root.addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(connect, FrameLayout.LayoutParams(MATCH, MATCH))
+        web.visibility = View.INVISIBLE
+        setContentView(root)
+        startDiscovery()
     }
 
     override fun onDestroy() {
-        main.removeCallbacks(poll)
-        val active = client
-        client = null
-        worker.execute { runCatching { active?.logout() } }
-        worker.shutdown()
+        stopDiscovery()
+        web.destroy()
         super.onDestroy()
     }
 
-    // ---------- Sign-in screen ----------
-
-    private fun showLogin(message: String?) {
-        main.removeCallbacks(poll)
-        client = null
-        val prefs = getSharedPreferences("hub", Context.MODE_PRIVATE)
-        val root = column(padding = 24)
-        root.addView(label("Meridian Secure Chat", 26f, bold = true, color = INK))
-        root.addView(label("Connect to the Enterprise Simulator hub on your network. TLS 1.3, pinned " +
-            "certificate, ECDH P-256 session key and AES-GCM on every route.", 14f, color = MUTED), spaced(8, 20))
-
-        val hub = field("Hub address, e.g. 192.168.1.20:55443", prefs.getString("hub", ""))
-        val pin = field("Hub certificate SHA-256 fingerprint", prefs.getString("pin", ""))
-        pin.setTypeface(Typeface.MONOSPACE)
-        pin.textSize = 13f
-        val email = field("Work email", prefs.getString("email", ""))
-        email.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-        val password = field("Password", "")
-        password.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        val partner = CheckBox(this).apply {
-            text = "I work for Corvane Logistics (sign in through their SAML 2.0 identity provider)"
-            isChecked = prefs.getBoolean("partner", false)
+    @Deprecated("Activity.onBackPressed is fine for an app without AndroidX")
+    override fun onBackPressed() {
+        when {
+            connect.visibility != View.VISIBLE && web.canGoBack() -> web.goBack()
+            connect.visibility != View.VISIBLE -> showConnect("Choose a hub, or tap one to reconnect.")
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
-        val status = label(message ?: "", 14f, color = ERROR)
-        val connect = Button(this).apply { text = "Sign in" }
-        for (view in listOf(hub, pin, email, password, partner, status, connect)) root.addView(view, spaced(0, 10))
-        root.addView(label("The hub prints its fingerprint when it starts (Start_Enterprise_Hub.bat or " +
-            "start_pi_hub.sh). Worker passwords come from --show-accounts.", 12f, color = MUTED), spaced(12, 0))
+    }
 
-        password.setOnEditorActionListener { _, action, _ ->
-            if (action == EditorInfo.IME_ACTION_DONE) connect.performClick()
-            false
+    // ---------- Discovery (DNS-SD / mDNS) ----------
+
+    private fun startDiscovery() {
+        found.clear()
+        renderHubs()
+        status.text = "Looking for the Meridian hub on this network…"
+        spinner.visibility = View.VISIBLE
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        multicast = wifi.createMulticastLock("meridian-discovery").apply { setReferenceCounted(false); acquire() }
+        val manager = getSystemService(Context.NSD_SERVICE) as NsdManager
+        nsd = manager
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(serviceType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = ui.post {
+                status.text = "Automatic discovery is unavailable on this network. Enter the hub address below."
+                spinner.visibility = View.GONE
+                manual.visibility = View.VISIBLE
+            }.let { }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onServiceFound(info: NsdServiceInfo) = ui.post { queueResolve(info) }.let { }
+            override fun onServiceLost(info: NsdServiceInfo) = ui.post {
+                found.remove(info.serviceName)
+                renderHubs()
+            }.let { }
         }
-        connect.setOnClickListener {
-            prefs.edit().putString("hub", hub.text.toString().trim()).putString("pin", pin.text.toString().trim())
-                .putString("email", email.text.toString().trim()).putBoolean("partner", partner.isChecked).apply()
-            connect.isEnabled = false
-            status.setTextColor(MUTED)
-            status.text = if (partner.isChecked) "Signing in through Corvane Logistics (SAML 2.0)…" else "Signing in…"
-            val address = hub.text.toString().trim()
-            val pinText = pin.text.toString()
-            val user = email.text.toString().trim()
-            val secret = password.text.toString()
-            val saml = partner.isChecked
-            worker.execute {
-                try {
-                    val host = address.substringBefore(':')
-                    val port = address.substringAfter(':', "55443").toIntOrNull() ?: 55443
-                    require(host.isNotEmpty()) { "Enter the hub address." }
-                    val hubClient = HubClient(host, port, pinText)
-                    if (saml) hubClient.loginPartner(user, secret) else hubClient.login(user, secret)
-                    main.post {
-                        client = hubClient
-                        showChat()
-                    }
-                } catch (e: Exception) {
-                    main.post {
-                        connect.isEnabled = true
-                        status.setTextColor(ERROR)
-                        status.text = describe(e)
-                    }
+        discovery = listener
+        manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        ui.postDelayed({
+            if (found.isEmpty() && connect.visibility == View.VISIBLE && current == null) {
+                status.text = "No hub answered yet. Make sure the phone is on the same Wi-Fi as the hub, " +
+                    "or enter the address below."
+                manual.visibility = View.VISIBLE
+            }
+        }, 6000)
+    }
+
+    private fun stopDiscovery() {
+        discovery?.let { runCatching { nsd?.stopServiceDiscovery(it) } }
+        discovery = null
+        multicast?.let { if (it.isHeld) it.release() }
+    }
+
+    private fun queueResolve(info: NsdServiceInfo) {
+        resolveQueue.addLast(info)
+        resolveNext()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveNext() {
+        if (resolving) return
+        val next = resolveQueue.removeFirstOrNull() ?: return
+        resolving = true
+        nsd?.resolveService(next, object : NsdManager.ResolveListener {
+            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = ui.post {
+                resolving = false
+                resolveNext()
+            }.let { }
+
+            override fun onServiceResolved(info: NsdServiceInfo) = ui.post {
+                resolving = false
+                val pin = info.attributes["pin"]?.toString(Charsets.US_ASCII)
+                val address = info.host?.hostAddress
+                if (pin != null && address != null && !address.contains(':')) {
+                    found[info.serviceName] = Hub(info.serviceName, address, info.port, pin)
+                    renderHubs()
+                    autoConnect()
+                }
+                resolveNext()
+            }.let { }
+        })
+    }
+
+    /** One known hub with the remembered key connects at once; a single new hub asks for one tap. */
+    private fun autoConnect() {
+        if (current != null || connect.visibility != View.VISIBLE) return
+        val trusted = found.values.filter { prefs.getString(it.name, null) == it.pin }
+        if (trusted.size == 1) {
+            open(trusted[0])
+        } else {
+            status.text = if (found.size == 1) "Found the hub. Tap it to connect." else "Choose a hub."
+            spinner.visibility = View.GONE
+        }
+    }
+
+    // ---------- Trust ----------
+
+    private fun choose(hub: Hub) {
+        val remembered = prefs.getString(hub.name, null)
+        when {
+            remembered == hub.pin -> open(hub)
+            remembered != null -> AlertDialog.Builder(this)
+                .setTitle("The hub's key changed")
+                .setMessage("\"${hub.name}\" now presents a different key than before:\n\n" +
+                    "remembered ${remembered}\nnow ${hub.pin}\n\nSomeone may be impersonating the hub. " +
+                    "Only continue if the hub key was replaced on purpose.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Trust the new key") { _, _ -> remember(hub); open(hub) }
+                .show()
+            else -> AlertDialog.Builder(this)
+                .setTitle("Trust this hub?")
+                .setMessage("${hub.name}\n${hub.address}:${hub.port}\n\nKey pin\n${hub.pin}\n\n" +
+                    "Compare it with the pin the hub printed when it started. The app remembers it and " +
+                    "will refuse any other key for this hub.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Trust and connect") { _, _ -> remember(hub); open(hub) }
+                .show()
+        }
+    }
+
+    private fun remember(hub: Hub) {
+        prefs.edit().putString(hub.name, hub.pin).apply()
+    }
+
+    private fun spkiPin(error: SslError): String? {
+        val certificate = error.certificate?.x509Certificate ?: return null
+        val digest = MessageDigest.getInstance("SHA-256").digest(certificate.publicKey.encoded)
+        return Base64.encodeToString(digest, Base64.NO_WRAP)
+    }
+
+    // ---------- Workspace ----------
+
+    private fun open(hub: Hub) {
+        current = hub
+        shown = false
+        status.text = "Connecting to ${hub.name}…"
+        spinner.visibility = View.VISIBLE
+        web.loadUrl("https://${hub.address}:${hub.port}/")
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun buildWebView() = WebView(this).apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.textZoom = 100
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        setBackgroundColor(PAPER)
+        webChromeClient = WebChromeClient()
+        webViewClient = object : WebViewClient() {
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                val hub = current
+                val host = Uri.parse(error.url).host
+                // The hub certificate is self-signed, so the platform reports an error for it. It is
+                // accepted only for the chosen hub and only if it carries exactly the pinned public key.
+                if (hub != null && host == hub.address && spkiPin(error) == hub.pin) {
+                    handler.proceed()
+                } else {
+                    handler.cancel()
+                    showConnect("Refused: the hub's certificate does not carry the pinned key. " +
+                        "Nothing was sent.")
+                }
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val hub = current ?: return true
+                val url = request.url
+                return !(url.scheme == "https" && url.host == hub.address && url.port == hub.port)
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {}
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (!shown && current != null && connect.visibility == View.VISIBLE) {
+                    shown = true
+                    reveal()
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) {
+                    showConnect("Could not reach ${current?.name ?: "the hub"} (${error.description}). " +
+                        "Is the hub running and on the same network?")
                 }
             }
         }
-        setContentView(ScrollView(this).apply { addView(root) })
     }
 
-    // ---------- Chat screen ----------
-
-    private fun showChat() {
-        val hub = client ?: return
-        routes = hub.chatRoutes()
-        current = routes.firstOrNull()
-        lastShown = null
-        val user = hub.user()
-        val workspace = hub.workspace()
-        val partner = workspace == "partner"
-
-        val root = column(padding = 16)
-        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(avatar(user, 44))
-        val who = column(padding = 0)
-        who.addView(label(Json.string(user, "name") ?: "", 17f, bold = true, color = INK))
-        who.addView(label("${Json.string(user, "title")} · ${WORKSPACES[workspace]}", 13f, color = MUTED))
-        who.addView(label(if (hub.session()["method"] == "saml") "Federated via SAML 2.0 · Corvane Logistics"
-            else "Meridian SSO", 12f, color = ACCENT))
-        header.addView(who, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
-        val signOut = Button(this).apply { text = "Sign out" }
-        header.addView(signOut)
-        root.addView(header)
-
-        val channels = Spinner(this)
-        channels.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, routes.map { channelName(it) })
-        root.addView(channels, spaced(14, 4))
-        val level = label("", 12f, color = MUTED)
-        root.addView(level)
-
-        val scroll = ScrollView(this)
-        val list = column(padding = 4)
-        scroll.addView(list)
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
-        messageList = list
-        messageScroll = scroll
-
-        val confirm = CheckBox(this).apply { text = "I confirm this message can leave the enterprise" }
-        root.addView(confirm)
-        val inputRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val input = EditText(this).apply {
-            hint = "Message"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            maxLines = 4
-        }
-        val send = Button(this).apply { text = "Send" }
-        inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        inputRow.addView(send)
-        root.addView(inputRow)
-        val status = label("", 12f, color = ERROR)
-        statusLine = status
-        root.addView(status)
-
-        fun select(route: Map<String, Any?>) {
-            current = route
-            lastShown = null
-            list.removeAllViews()
-            val n = Json.integer(route, "level")
-            level.text = LEVELS[n]
-            level.setTextColor(LEVEL_COLORS[n] ?: MUTED)
-            confirm.visibility = if (n == 3 && !partner) View.VISIBLE else View.GONE
-            confirm.isChecked = false
-            refresh()
-        }
-        channels.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = select(routes[position])
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-        current?.let { select(it) }
-
-        send.setOnClickListener {
-            val route = current ?: return@setOnClickListener
-            val text = input.text.toString().trim()
-            if (text.isEmpty()) return@setOnClickListener
-            val needsConfirm = Json.integer(route, "level") == 3 && !partner
-            if (needsConfirm && !confirm.isChecked) {
-                Toast.makeText(this, "Confirm that this message may leave the enterprise.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            send.isEnabled = false
-            worker.execute {
-                try {
-                    hub.send(route, text, needsConfirm)
-                    main.post {
-                        input.text.clear()
-                        confirm.isChecked = false
-                        send.isEnabled = true
-                        refresh()
-                    }
-                } catch (e: Exception) {
-                    main.post {
-                        send.isEnabled = true
-                        handleError(e)
-                    }
-                }
-            }
-        }
-        signOut.setOnClickListener {
-            main.removeCallbacks(poll)
-            worker.execute { runCatching { hub.logout() } }
-            showLogin(null)
-        }
-        setContentView(root)
-        main.removeCallbacks(poll)
-        main.postDelayed(poll, POLL_MILLIS)
+    private fun reveal() {
+        stopDiscovery()
+        web.alpha = 0f
+        web.visibility = View.VISIBLE
+        web.animate().alpha(1f).setDuration(320).start()
+        connect.animate().alpha(0f).translationY(-dp(24).toFloat()).setDuration(320).withEndAction {
+            connect.visibility = View.GONE
+            connect.translationY = 0f
+        }.start()
     }
 
-    private fun refresh() {
-        val hub = client ?: return
-        val route = current ?: return
-        worker.execute {
-            try {
-                val messages = hub.read(route).map { Json.`object`(it) }
-                main.post { if (route === current && hub === client) render(hub, messages) }
-            } catch (e: Exception) {
-                main.post { if (hub === client) handleError(e) }
-            }
-        }
+    private fun showConnect(message: String) {
+        current = null
+        web.stopLoading()
+        web.visibility = View.INVISIBLE
+        connect.alpha = 0f
+        connect.visibility = View.VISIBLE
+        connect.animate().alpha(1f).setDuration(250).start()
+        status.text = message
+        spinner.visibility = View.GONE
+        if (discovery == null) startDiscovery()
+        status.text = message
     }
 
-    private fun render(hub: HubClient, messages: List<Map<String, Any?>>) {
-        statusLine?.text = ""
-        val latest = messages.lastOrNull()?.get("id") as String?
-        if (latest != null && latest == lastShown) return
-        lastShown = latest
-        val list = messageList ?: return
-        list.removeAllViews()
-        if (messages.isEmpty()) list.addView(label("No messages yet.", 14f, color = MUTED), spaced(12, 0))
-        val me = Json.string(hub.user(), "email")
-        for (message in messages) {
-            val authorEmail = message["author"] as String?
-            val author = hub.person(authorEmail)
-            val sender = message["sender"] as String? ?: ""
-            val mine = if (authorEmail != null) authorEmail == me else sender == hub.workspace()
-            list.addView(bubble(author, sender, message, mine), spaced(6, 0))
-        }
-        messageScroll?.post { messageScroll?.fullScroll(View.FOCUS_DOWN) }
-    }
+    // ---------- Connect screen ----------
 
-    private fun handleError(e: Exception) {
-        if (e is HubClient.HubException && e.status == 401) {
-            showLogin("Your session ended. Sign in again.")
-        } else {
-            statusLine?.text = describe(e)
+    private fun buildConnectScreen(): LinearLayout {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(28), dp(22), dp(22))
         }
-    }
-
-    // ---------- Views ----------
-
-    private fun bubble(author: Map<String, Any?>?, sender: String, message: Map<String, Any?>, mine: Boolean): View {
-        val name = author?.let { Json.string(it, "name") } ?: WORKSPACES[sender] ?: sender
-        val row = LinearLayout(this).apply {
-            gravity = (if (mine) Gravity.END else Gravity.START) or Gravity.BOTTOM
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(26), dp(22), dp(24))
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(BRAND_DARK, BRAND, BRAND_END))
+                .apply { cornerRadius = dp(22).toFloat() }
+            addView(text("MERIDIAN DYNAMICS", 12f, GOLD, bold = true, spacing = .12f))
+            addView(text("Secure Workspace", 30f, Color.WHITE, bold = true).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(text("IT, HR, Sales and Corvane Logistics on one encrypted hub. TLS 1.3, a fresh ECDH " +
+                "session key per sign-in, and AES-GCM per trust level.", 15f, 0xFFE9E4F7.toInt()))
         }
-        val face = avatar(author ?: mapOf("name" to name, "email" to sender), 34)
-        val box = column(padding = 10).apply {
+        column.addView(hero)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
             background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(if (mine) TINT else Color.WHITE)
-                setStroke(dp(1), LINE)
+                cornerRadius = dp(18).toFloat(); setColor(Color.WHITE); setStroke(dp(1), LINE)
             }
         }
-        box.addView(label("$name · ${WORKSPACES[sender] ?: sender} · ${time(message["created"] as String?)}", 11f,
-            bold = true, color = MUTED))
-        box.addView(label(message["message"] as String? ?: "", 15f, color = INK))
-        val boxParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        if (mine) {
-            boxParams.marginStart = dp(40)
-            boxParams.marginEnd = dp(8)
-            row.addView(box, boxParams)
-            row.addView(face)
-        } else {
-            boxParams.marginStart = dp(8)
-            boxParams.marginEnd = dp(40)
-            row.addView(face)
-            row.addView(box, boxParams)
-        }
-        return row
-    }
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        spinner = ProgressBar(this).apply { isIndeterminate = true }
+        row.addView(spinner, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) })
+        status = text("", 15f, INK)
+        row.addView(status, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(row)
+        hubList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
+        card.addView(hubList)
+        card.addView(link("Enter an address instead") { manual.visibility = View.VISIBLE })
+        manual = buildManual().apply { visibility = View.GONE }
+        card.addView(manual)
+        column.addView(card, LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16) })
+        column.addView(text("The workspace is the same app as on the PC and the Raspberry Pi.", 12f, MUTED)
+            .apply { setPadding(dp(4), dp(14), dp(4), 0) })
 
-    /** Initials on a colour derived from the email, the same rule as the web UI. */
-    private fun avatar(person: Map<String, Any?>, size: Int): TextView {
-        val name = person["name"] as String? ?: "?"
-        val key = person["email"] as String? ?: name
-        var hash = 7L
-        key.codePoints().forEach { hash = (hash * 31 + it) and 0xffffffffL }
-        val hue = (hash % 360).toFloat()
-        val parts = name.trim().split(Regex("\\s+"))
-        val initials = (person["initials"] as String?)
-            ?: (parts.first().take(1) + (if (parts.size > 1) parts.last().take(1) else "")).uppercase()
-        return TextView(this).apply {
-            text = initials
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(size) * 0.38f)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.HSVToColor(floatArrayOf(hue, 0.55f, 0.35f)))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.HSVToColor(floatArrayOf(hue, 0.18f, 0.97f)))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
-            contentDescription = name
+        val scroll = ScrollView(this).apply { isFillViewport = true; addView(column) }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(PAPER)
+            addView(scroll, LinearLayout.LayoutParams(MATCH, MATCH))
         }
     }
 
-    private fun column(padding: Int) = LinearLayout(this).apply {
+    private fun buildManual() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(padding), dp(padding), dp(padding), dp(padding))
+        setPadding(0, dp(10), 0, 0)
+        val address = field("Hub address, e.g. 192.168.1.20", prefs.getString("manual.address", ""))
+        val pin = field("Hub key pin (44 characters ending in =)", prefs.getString("manual.pin", ""))
+        addView(address)
+        addView(pin)
+        addView(primary("Connect") {
+            val (host, port) = address.text.toString().trim().let { value ->
+                val parts = value.split(':')
+                parts[0] to (parts.getOrNull(1)?.toIntOrNull() ?: DEFAULT_PORT)
+            }
+            val key = pin.text.toString().trim()
+            if (host.isEmpty() || !PIN_PATTERN.matches(key)) {
+                status.text = "Enter the hub address and the 44-character key pin that the hub printed."
+                return@primary
+            }
+            prefs.edit().putString("manual.address", address.text.toString().trim()).putString("manual.pin", key).apply()
+            choose(Hub(host, host, port, key))
+        })
     }
 
-    private fun label(text: String, size: Float, bold: Boolean = false, color: Int = INK) = TextView(this).apply {
-        this.text = text
-        textSize = size
-        setTextColor(color)
-        if (bold) setTypeface(typeface, Typeface.BOLD)
+    private fun renderHubs() {
+        hubList.removeAllViews()
+        found.values.forEachIndexed { index, hub ->
+            val known = prefs.getString(hub.name, null)
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat(); setColor(0xFFF7F5FC.toInt()); setStroke(dp(1), LINE)
+                }
+                isClickable = true
+                setOnClickListener { choose(hub) }
+                val badge = TextView(context).apply {
+                    text = "HUB"; gravity = Gravity.CENTER; setTextColor(Color.WHITE); textSize = 11f
+                    typeface = Typeface.DEFAULT_BOLD
+                    background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(BRAND) }
+                }
+                addView(badge, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) })
+                val labels = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                labels.addView(text(hub.name, 16f, INK, bold = true))
+                labels.addView(text("${hub.address}:${hub.port} · " +
+                    when (known) { hub.pin -> "trusted"; null -> "new, tap to check its key"; else -> "KEY CHANGED" },
+                    13f, if (known != null && known != hub.pin) 0xFFB3261E.toInt() else MUTED))
+                addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(text("→", 20f, BRAND, bold = true))
+            }
+            item.alpha = 0f
+            item.translationY = dp(10).toFloat()
+            hubList.addView(item, LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+            item.animate().alpha(1f).translationY(0f).setStartDelay(index * 60L).setDuration(260).start()
+        }
+    }
+
+    // ---------- Small view helpers ----------
+
+    private fun text(value: String, size: Float, color: Int, bold: Boolean = false, spacing: Float = 0f) =
+        TextView(this).apply {
+            text = value; textSize = size; setTextColor(color); letterSpacing = spacing
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun link(value: String, action: () -> Unit) = text(value, 14f, BRAND, bold = true).apply {
+        setPadding(0, dp(14), 0, dp(4)); setOnClickListener { action() }
     }
 
     private fun field(hint: String, value: String?) = EditText(this).apply {
         this.hint = hint
         setText(value ?: "")
         isSingleLine = true
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
     }
 
-    private fun spaced(top: Int, bottom: Int) = LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-    ).apply {
-        topMargin = dp(top)
-        bottomMargin = dp(bottom)
+    private fun primary(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(BRAND) }
+        setOnClickListener { action() }
     }
 
-    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-
-    private fun channelName(route: Map<String, Any?>): String {
-        val peer = route["peer"] as String? ?: ""
-        val level = Json.integer(route, "level")
-        val name = if (level == 1) "Inside ${WORKSPACES[peer]}" else WORKSPACES[peer] ?: peer
-        return "$name · Level $level"
-    }
-
-    private fun time(value: String?): String = try {
-        OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault()).format(TIME_FORMAT)
-    } catch (e: Exception) {
-        ""
-    }
-
-    private fun describe(e: Exception): String = when {
-        e is HubClient.HubException -> e.message ?: "The hub refused the request."
-        e.message?.contains("pinned fingerprint") == true || e.cause?.message?.contains("pinned fingerprint") == true ->
-            "The hub certificate does not match the fingerprint. Check it against the hub's start-up output."
-        e is IllegalArgumentException -> e.message ?: "Check the hub address and fingerprint."
-        else -> "Could not reach the hub: ${e.message ?: e.javaClass.simpleName}"
-    }
+    private fun dp(value: Int) =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
-        private const val POLL_MILLIS = 3000L
-        private val TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM HH:mm")
-        private val WORKSPACES = mapOf("it" to "IT", "hr" to "HR", "sales" to "Sales", "partner" to "Corvane Logistics")
-        private val LEVELS = mapOf(
-            1 to "Level 1 · within department · AES-128-GCM",
-            2 to "Level 2 · between departments · AES-256-GCM",
-            3 to "Level 3 · external boundary · AES-256-GCM",
-        )
-        private val INK = Color.rgb(0x2b, 0x2a, 0x4a)
-        private val MUTED = Color.rgb(0x6b, 0x6d, 0x86)
-        private val ACCENT = Color.rgb(0x51, 0x42, 0xa6)
-        private val ERROR = Color.rgb(0x97, 0x2e, 0x41)
-        private val TINT = Color.rgb(0xf0, 0xee, 0xfb)
-        private val LINE = Color.rgb(0xe2, 0xdf, 0xf2)
-        private val LEVEL_COLORS = mapOf(1 to Color.rgb(0x24, 0x59, 0x42), 2 to Color.rgb(0x49, 0x34, 0x97),
-            3 to Color.rgb(0x78, 0x3f, 0x1d))
+        private const val SERVICE_TYPE = "_meridian-hub._tcp"
+        private const val DEFAULT_PORT = 55443
+        private val PIN_PATTERN = Regex("[A-Za-z0-9+/]{43}=")
+        private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+        private const val BRAND = 0xFF5142A6.toInt()
+        private const val BRAND_DARK = 0xFF262450.toInt()
+        private const val BRAND_END = 0xFF6450A0.toInt()
+        private const val GOLD = 0xFFF8DFAC.toInt()
+        private const val PAPER = 0xFFF5F4FA.toInt()
+        private const val INK = 0xFF1B1A3A.toInt()
+        private const val MUTED = 0xFF6B6886.toInt()
+        private const val LINE = 0xFFE2DEF1.toInt()
     }
 }

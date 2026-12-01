@@ -1,6 +1,7 @@
 """TLS 1.3 browser application for the IT, HR, and Sales enterprise simulator."""
 import argparse
 import base64
+import contextlib
 import html
 import json
 import os
@@ -16,13 +17,13 @@ from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from enterprise_client import certificate_fingerprint, pretty_pin
+from enterprise_client import certificate_spki_pin
 from Enterprise_Identity import (BY_EMAIL, ORGANIZATION, PARTNER_ORGANIZATION, WORKERS,
                                  SingleSignOn, lab_password)
 from Enterprise_SAML import ACS_PATH, IDP_PATH, PartnerIdP, SamlError, ServiceProvider, load_signing_key
@@ -120,7 +121,10 @@ class Session:
 
 
 class Enterprise:
-    def __init__(self, database, master, idp_key=None):
+    def __init__(self, database, master, idp_key=None, presets=False):
+        # Presentation presets publish every lab password to anyone who can reach the hub.
+        # They exist for live demos only and are off unless the hub is started with --presets.
+        self.presets = presets
         self.store = EncryptedStore(database, master)
         self.sso = SingleSignOn(master)
         partner_secret = derive(master, 'partner-idp')
@@ -139,6 +143,12 @@ class Enterprise:
         """Every fictive worker with the lab password of the identity provider that owns it."""
         return [(worker, self.partner_password(worker) if worker.federated else self.sso.password(worker))
                 for worker in WORKERS]
+
+    def preset_list(self):
+        if not self.presets:
+            return []
+        return [{**worker.profile(), 'password': password, 'federated': worker.federated}
+                for worker, password in self.accounts()]
 
     def password_login(self, payload):
         email, password = payload.get('email'), payload.get('password')
@@ -269,9 +279,16 @@ def avatar_html(worker):
     return f'<span class="avatar" style="--hue:{hue}" aria-hidden="true">{html.escape(worker.initials)}</span>'
 
 
-def idp_login_page(app, saml_request, request, message='', email=''):
+def idp_login_page(app, saml_request, request, message='', email='', hint=''):
+    passwords = {worker.email: password for worker, password in app.accounts()} if app.presets else {}
+    autofill = ''
+    if hint in passwords and hint in app.idp.workers and not message:
+        email = hint
+        autofill = f' data-autofill="{html.escape(passwords[hint])}"'
     people = ''.join(
-        f'<li><button type="button" class="person" data-email="{html.escape(w.email)}">{avatar_html(w)}'
+        f'<li><button type="button" class="person" data-email="{html.escape(w.email)}"'
+        + (f' data-password="{html.escape(passwords[w.email])}"' if w.email in passwords else '')
+        + f'>{avatar_html(w)}'
         f'<span><b>{html.escape(w.name)}</b><small>{html.escape(w.title)}</small></span></button></li>'
         for w in app.idp.workers.values())
     notice = f'<p class="notice" role="alert">{html.escape(message)}</p>' if message else ''
@@ -282,15 +299,16 @@ def idp_login_page(app, saml_request, request, message='', email=''):
     <h1>Sign in to continue to {ORGANIZATION}</h1>
     <p class="relying">The service provider <code>{html.escape(request["issuer"])}</code> asked us to confirm
       who you are. Your password stays with {PARTNER_ORGANIZATION}; {ORGANIZATION} only receives a signed assertion.</p>
-    <form method="post" action="{IDP_PATH}" class="idp-form">
+    <form method="post" action="{IDP_PATH}" class="idp-form"{autofill}>
       <input type="hidden" name="SAMLRequest" value="{html.escape(saml_request)}">
       <label>Work email<input name="email" type="email" required autocomplete="username" value="{html.escape(email)}"></label>
       <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
       {notice}
       <button type="submit">Sign in</button>
     </form>
-    <details><summary>Corvane workers</summary><ul class="people">{people}</ul>
-      <p class="hint">Passwords are printed by <code>Start_Enterprise.bat</code> or <code>--show-accounts</code>.</p></details>
+    <details{' open' if passwords else ''}><summary>Corvane workers</summary><ul class="people">{people}</ul>
+      <p class="hint">{'Presentation presets are on: pick a worker to sign in.' if passwords else
+        'Passwords are printed by <code>Start_Enterprise.bat</code> or <code>--show-accounts</code>.'}</p></details>
   </section>
   <p class="fine">Fictive organisation for the cryptography lab.</p>
 </main>'''
@@ -392,7 +410,8 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
             return
         if path == '/sso/accounts' and not post:
             self.send_json(200, {'organization': ORGANIZATION, 'people': [
-                worker.profile() for worker in WORKERS if not worker.federated]})
+                worker.profile() for worker in WORKERS if not worker.federated],
+                'presets': app.preset_list()})
             return
         if path == '/sso/login' and post:
             token = app.password_login(self.body())
@@ -453,6 +472,10 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
         except SamlError as exc:
             self.send_html(400, error_page('Partner sign-in unavailable', str(exc)))
             return
+        hint = parse_qs(urlsplit(self.path).query).get('hint', [''])[0].strip().lower()
+        if hint in app.idp.workers:
+            # A login_hint only pre-selects the account at the IdP; it is not part of the SAML exchange.
+            location += '&' + urlencode({'login_hint': hint})
         self.redirect(location, [('Set-Cookie', cookie(SAML_COOKIE, request_id, 600))])
 
     def partner_idp(self, app, post):
@@ -463,7 +486,8 @@ class EnterpriseHandler(BaseHTTPRequestHandler):
             except SamlError as exc:
                 self.send_html(400, error_page('Invalid sign-in request', str(exc)))
                 return
-            self.send_html(200, idp_login_page(app, encoded, request))
+            hint = parse_qs(urlsplit(self.path).query).get('login_hint', [''])[0].strip().lower()
+            self.send_html(200, idp_login_page(app, encoded, request, hint=hint))
             return
         fields = self.form()
         encoded = fields.get('SAMLRequest', '')
@@ -555,6 +579,25 @@ def print_accounts(app):
         print(f'{labels[worker.workspace]:<15} {worker.email:<{width}}  {password}  {worker.name}')
 
 
+@contextlib.contextmanager
+def advertised(enabled, port, pin):
+    if not enabled:
+        yield
+        return
+    try:
+        from Hub_Discovery import Advertiser
+        advertiser = Advertiser(port, pin)
+    except (ImportError, OSError) as exc:
+        print(f'Automatic discovery is off ({exc}). Clients can still connect by address.')
+        yield
+        return
+    print(f'Announced on the local network as https://{advertiser.host_name}:{port} (mDNS / DNS-SD).')
+    try:
+        yield
+    finally:
+        advertiser.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='127.0.0.1')
@@ -565,20 +608,30 @@ def main():
     parser.add_argument('--master-key', type=Path, default=Path('enterprise-secrets/master.key'))
     parser.add_argument('--idp-key', type=Path, default=Path('enterprise-secrets/partner-idp.pem'),
                         help='Signing key of the fictive Corvane Logistics SAML identity provider.')
+    parser.add_argument('--presets', action='store_true',
+                        help='Presentation mode: show one-click sign-in presets with every lab password. '
+                             'Anyone who can reach the hub can then sign in as any worker.')
+    parser.add_argument('--advertise', action='store_true',
+                        help='Announce the hub on the local network (mDNS / DNS-SD) so the PC, Pi and '
+                             'Android apps find it automatically.')
     parser.add_argument('--show-accounts', '--show-codes', action='store_true',
                         help='Print the fictive workers and their lab passwords, then exit.')
     args = parser.parse_args()
     try:
         app = Enterprise(args.database, load_master(args.master_key, args.database),
-                         load_signing_key(args.idp_key))
+                         load_signing_key(args.idp_key), presets=args.presets)
         if args.show_accounts:
             print_accounts(app)
             return
         context = tls_server_context(args.cert, args.key_file)
-        pin = pretty_pin(certificate_fingerprint(args.cert))
-        with EnterpriseServer((args.host, args.port), app, context) as server:
+        pin = certificate_spki_pin(args.cert)
+        with EnterpriseServer((args.host, args.port), app, context) as server, \
+                advertised(args.advertise, server.server_port, pin):
             print(f'Enterprise simulator listening on {args.host}:{server.server_port} (TLS 1.3)')
-            print(f'Certificate SHA-256 fingerprint for Pi and Android clients: {pin}', flush=True)
+            print(f'Hub key pin (SHA-256 of the public key): {pin}')
+            if args.presets:
+                print('Presentation presets are ON: every lab password is shown on the sign-in page.')
+            print('Press Ctrl+C to stop.', flush=True)
             server.serve_forever()
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(1, f'{exc}\n')

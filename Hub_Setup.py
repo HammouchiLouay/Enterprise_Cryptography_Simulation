@@ -1,9 +1,9 @@
 """Prepare a LAN hub certificate for the Enterprise Simulator (PC or Raspberry Pi).
 
-Creates certs/lan/server.crt and server.key with the machine's LAN address(es) and host name in
-the subject alternative names, reusing an existing certificate while it still covers them and is
-valid for more than a day. Prints the URLs and the SHA-256 fingerprint that the Pi and Android
-clients pin.
+Creates certs/lan/server.crt and server.key with the machine's LAN address(es), its host name and
+meridian-hub.local in the subject alternative names. The certificate is reissued when the addresses
+change or it nears expiry, but always with the same private key, so the hub key pin that the PC, Pi
+and Android apps remember never changes.
 """
 import argparse
 import ipaddress
@@ -12,9 +12,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from Generate_TLS_Cert import create_certificate
-from enterprise_client import certificate_fingerprint, pretty_pin
+from enterprise_client import certificate_spki_pin
 
 
 def lan_addresses():
@@ -43,7 +44,7 @@ def lan_addresses():
 
 def covers(cert_path, ips, names):
     certificate = x509.load_pem_x509_certificate(cert_path.read_bytes())
-    if certificate.not_valid_after_utc < datetime.now(timezone.utc) + timedelta(days=1):
+    if certificate.not_valid_after_utc < datetime.now(timezone.utc) + timedelta(days=7):
         return False
     san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     have_ips = {str(item) for item in san.get_values_for_type(x509.IPAddress)}
@@ -62,17 +63,30 @@ def main():
 
     ips = list(dict.fromkeys([*lan_addresses(), *args.ip]))
     host = socket.gethostname().lower()
-    names = sorted({host, f'{host}.local', *args.dns})
+    names = sorted({host, f'{host}.local', 'meridian-hub.local', *args.dns})
     folder = Path(args.out)
+    prepare(folder, ips, names, args.force)
     cert = folder / 'server.crt'
-    if args.force or not cert.exists() or not covers(cert, ips, names):
-        create_certificate(folder, force=True, dns_names=names, ip_addresses=ips)
-    pin = certificate_fingerprint(cert)
-    print('Hub addresses for the Pi and Android clients:')
-    for index, address in enumerate([*ips, f'{host}.local']):
-        print(f'  https://{address}:{args.port}' + ('   <- default network interface' if index == 0 and ips else ''))
-    print(f'Hub certificate SHA-256 fingerprint (pin this on every client):\n  {pretty_pin(pin)}')
+    print('Hub addresses (the apps find the hub by themselves on the same network):')
+    for address in ['meridian-hub.local', *ips]:
+        print(f'  https://{address}:{args.port}')
+    print(f'Hub key pin: {certificate_spki_pin(cert)}')
     print(f'Certificate valid until {x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc:%Y-%m-%d}.')
+
+
+def prepare(folder, ips=None, names=None, force=False):
+    """Make sure folder/server.crt covers this machine; keep folder/server.key if it exists."""
+    folder = Path(folder)
+    if ips is None:
+        ips = lan_addresses()
+    if names is None:
+        host = socket.gethostname().lower()
+        names = sorted({host, f'{host}.local', 'meridian-hub.local'})
+    cert, key = folder / 'server.crt', folder / 'server.key'
+    if force or not cert.exists() or not key.exists() or not covers(cert, ips, names):
+        existing = serialization.load_pem_private_key(key.read_bytes(), None) if key.exists() else None
+        create_certificate(folder, force=True, dns_names=names, ip_addresses=ips, private_key=existing, days=397)
+    return cert, key
 
 
 if __name__ == '__main__':

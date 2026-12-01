@@ -49,6 +49,7 @@ button, .link-button {
 }
 button:hover, .link-button:hover { background: var(--brand-dark); }
 button:active { transform: scale(.98); }
+button.working { animation: pulse 1s ease-in-out infinite; }
 .notice { margin: 0; color: #9d2b2b; font-size: .9rem; animation: shake .35s ease; }
 details { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 14px; }
 summary { cursor: pointer; font-weight: 650; color: var(--muted); }

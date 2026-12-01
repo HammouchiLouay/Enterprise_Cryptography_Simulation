@@ -1,10 +1,12 @@
 """Headless secure-chat client for Raspberry Pi OS (works on any OS with Python 3.10+).
 
+For a Pi without a desktop. With a desktop, start_meridian.sh opens the full workspace instead.
 Connects to an Enterprise Simulator hub on the LAN, signs in as a fictive worker and chats on
-the same encrypted channels as the browser and the Android app.
+the same encrypted channels as the workspace app on PC, Pi and Android.
 
-  python3 Pi_Client.py --hub 192.168.1.20 --pin AB:CD:... --email priya.raman@meridian-dynamics.example
-  python3 Pi_Client.py --hub 192.168.1.20 --cert hub.crt --partner --email lea.fischer@corvane-logistics.example
+  python3 Pi_Client.py --email priya.raman@meridian-dynamics.example          # finds the hub by itself
+  python3 Pi_Client.py --hub 192.168.1.20 --pin <hub key pin> --email ...
+  python3 Pi_Client.py --partner --email lea.fischer@corvane-logistics.example
 
 Commands inside the chat: /channels, /join <number>, /who, /quit. Anything else is sent.
 """
@@ -14,8 +16,7 @@ import sys
 import threading
 from datetime import datetime
 
-from enterprise_client import (LEVEL_NAMES, HubClient, HubError, certificate_fingerprint, normalize_pin,
-                               pretty_pin)
+from enterprise_client import LEVEL_NAMES, HubClient, HubError, certificate_spki_pin, normalize_pin
 
 NAMES = {'it': 'IT', 'hr': 'HR', 'sales': 'Sales', 'partner': 'Corvane Logistics'}
 POLL_SECONDS = 3
@@ -91,19 +92,29 @@ class Chat:
 
 def main():
     parser = argparse.ArgumentParser(description='Secure chat client for the Enterprise Simulator hub.')
-    parser.add_argument('--hub', required=True, help='Hub address, e.g. 192.168.1.20 or pi-lab.local:55443')
-    pin = parser.add_mutually_exclusive_group(required=True)
-    pin.add_argument('--pin', help='SHA-256 fingerprint of the hub certificate (printed by the hub at start).')
+    parser.add_argument('--hub', help='Hub address, e.g. 192.168.1.20. Without it the hub is found on the LAN.')
+    pin = parser.add_mutually_exclusive_group()
+    pin.add_argument('--pin', help='Hub key pin (printed by the hub at start).')
     pin.add_argument('--cert', help='Copy of the hub certificate (server.crt) to pin.')
     parser.add_argument('--email', required=True)
     parser.add_argument('--partner', action='store_true', help='Sign in through the Corvane SAML 2.0 IdP.')
     args = parser.parse_args()
 
-    host, _, port = args.hub.partition(':')
-    try:
-        fingerprint = normalize_pin(args.pin) if args.pin else certificate_fingerprint(args.cert)
-    except (OSError, ValueError) as exc:
-        parser.exit(2, f'{exc}\n')
+    if args.hub:
+        if not (args.pin or args.cert):
+            parser.exit(2, '--hub needs --pin or --cert.\n')
+        host, _, port = args.hub.partition(':')
+        try:
+            fingerprint = normalize_pin(args.pin) if args.pin else certificate_spki_pin(args.cert)
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f'{exc}\n')
+    else:
+        from Hub_Discovery import discover
+        hubs = discover(3.0, first=True)
+        if not hubs:
+            parser.exit(1, 'No hub announced itself on this network. Use --hub and --pin.\n')
+        host, port, fingerprint = hubs[0]['address'], hubs[0]['port'], hubs[0]['pin']
+        print(f'Found {hubs[0]["name"]} at {host}:{port}, key pin {fingerprint}')
     client = HubClient(host, port or 55443, fingerprint)
     password = getpass.getpass(f'Password for {args.email}: ')
     try:
@@ -113,7 +124,7 @@ def main():
     user = session['user']
     method = 'SAML 2.0 via Corvane Logistics' if session['method'] == 'saml' else 'Meridian SSO'
     print(f'Signed in as {user["name"]} ({user["title"]}, {NAMES[session["workspace"]]}) · {method}')
-    print(f'Hub certificate pinned: {pretty_pin(fingerprint)[:23]}… · TLS 1.3 · ECDH P-256 session key')
+    print(f'Hub key pinned: {fingerprint[:16]}… · TLS 1.3 · ECDH P-256 session key')
 
     chat = Chat(client)
     chat.channels()

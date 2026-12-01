@@ -80,22 +80,46 @@ def public_point(private_key):
 
 
 def normalize_pin(text):
-    pin = re.sub(r'[^0-9a-fA-F]', '', text or '').lower()
+    """Accept a hub key pin (base64 SHA-256 of the public key, as printed by the hub and used by
+    Chromium's --ignore-certificate-errors-spki-list) or, for older setups, a hex certificate fingerprint."""
+    text = (text or '').strip()
+    if re.fullmatch(r'[A-Za-z0-9+/]{43}=', text):
+        return text
+    pin = re.sub(r'[^0-9a-fA-F]', '', text).lower()
     if len(pin) != 64:
-        raise ValueError('A SHA-256 certificate fingerprint has 64 hexadecimal digits.')
+        raise ValueError('Expected the hub key pin printed by the hub (44 characters ending in "=").')
     return pin
 
 
-def certificate_fingerprint(path):
-    """Fingerprint of the first (leaf) certificate in a PEM file, which may hold a whole chain."""
+def spki_pin(certificate_der):
+    """Base64 SHA-256 of the certificate's SubjectPublicKeyInfo. It stays the same when the hub
+    renews its certificate with the same key, so clients pin it once."""
+    from cryptography import x509
+    public_key = x509.load_der_x509_certificate(certificate_der).public_key()
+    spki = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return base64.b64encode(hashlib.sha256(spki).digest()).decode('ascii')
+
+
+def leaf_der(path):
     with open(path, encoding='ascii') as handle:
         leaf = re.search(r'-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----', handle.read(), re.S)
     if not leaf:
         raise ValueError(f'{path} does not contain a PEM certificate.')
-    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(leaf.group(0))).hexdigest()
+    return ssl.PEM_cert_to_DER_cert(leaf.group(0))
+
+
+def certificate_spki_pin(path):
+    return spki_pin(leaf_der(path))
+
+
+def certificate_fingerprint(path):
+    """Fingerprint of the first (leaf) certificate in a PEM file, which may hold a whole chain."""
+    return hashlib.sha256(leaf_der(path)).hexdigest()
 
 
 def pretty_pin(pin):
+    if pin.endswith('='):
+        return pin
     return ':'.join(pin[i:i + 2] for i in range(0, len(pin), 2)).upper()
 
 
@@ -111,13 +135,14 @@ class HubClient:
     def _connect(self):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
-        # The hub certificate is pinned by its SHA-256 fingerprint, which is checked before any
+        # The hub is pinned by the SHA-256 of its public key (or of its certificate), checked before any
         # request byte is sent. CA validation is therefore not used for this self-signed lab cert.
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
         connection = http.client.HTTPSConnection(self.host, self.port, context=context, timeout=self.timeout)
         connection.connect()
-        actual = hashlib.sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()
+        der = connection.sock.getpeercert(binary_form=True)
+        actual = spki_pin(der) if self.pin.endswith('=') else hashlib.sha256(der).hexdigest()
         if not secrets.compare_digest(actual, self.pin):
             connection.close()
             raise PinError(pretty_pin(self.pin), pretty_pin(actual))

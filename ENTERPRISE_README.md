@@ -13,16 +13,18 @@ The simulator extends the HTTPS chat lab with a browser interface for a fictive 
 
 Use a Python interpreter with TLS 1.3 support and install the existing requirements. On Windows, you can use the existing virtual environment in the lab folder.
 
-On Windows, double-click `Start_Enterprise.bat`: it creates the venv and certificate if missing, prints the fictive worker accounts and their lab passwords, opens the browser and starts the server.
+On Windows, double-click `Start_Enterprise.bat`; on a Raspberry Pi, run `./start_meridian.sh`. Either one creates the venv on first start. It then finds the hub on the network, or becomes the hub, and opens the workspace in its own window with presentation presets. See [One app on PC, Raspberry Pi and Android](#one-app-on-pc-raspberry-pi-and-android).
+
+To run the hub by hand:
 
 ```sh
 python -m pip install -r requirements.txt
-python Generate_TLS_Cert.py --out certs/enterprise
+python Hub_Setup.py --out certs/lan
 python Enterprise_App.py --show-accounts
-python Enterprise_App.py --cert certs/enterprise/server.crt --key-file certs/enterprise/server.key
+python Enterprise_App.py --host 0.0.0.0 --cert certs/lan/server.crt --key-file certs/lan/server.key --advertise --presets
 ```
 
-Generate the certificate once. For browser testing, use a certificate trusted by the device and valid for the URL you open. The generated certificate is self-signed. On a Windows lab machine, it can be trusted for this exercise by importing its public certificate into the current user's trusted roots, then removing it when the exercise is over. Alternatively, supply a certificate issued by a trusted lab CA and its server key.
+A plain browser does not know the hub's self-signed certificate and warns once. The launcher's app window avoids that by pinning the hub key.
 
 Open [https://localhost:55443](https://localhost:55443) and sign in as one of the workers listed by `--show-accounts`. In **Secure chat**, choose **Corvane Logistics** and confirm the boundary crossing before sending. A Corvane worker sees the message in their partner inbox and can reply.
 
@@ -74,17 +76,50 @@ SQLite stores ciphertext for record fields, message bodies, sender and recipient
 
 The gateway is trusted to decrypt and route messages. The partner workspace models an external identity on the same gateway. Delivery stays inside the simulator. The lab authenticates individual workers, but authorisation is per workspace: every worker in a department has the same access. It does not implement roles, physical network segments, or end-to-end encryption between browsers. The tier choices are configured policy. Their performance impact has yet to be measured.
 
-## PC, Raspberry Pi and Android on one LAN
+## One app on PC, Raspberry Pi and Android
 
-Three clients chat through one hub with the same protocol. [PROTOCOL.md](PROTOCOL.md) describes it.
+All three platforms run the same workspace: the same screens, presets, animations and in-browser encryption. The hub serves it over TLS 1.3, and each platform opens it in an app window.
 
-| Device | Client | Start |
+| Device | Install | Start |
 | --- | --- | --- |
-| PC (Windows) | Browser UI, plus the hub itself | `Start_Enterprise_Hub.bat` |
-| Raspberry Pi OS | Hub (optional) and/or the terminal client `Pi_Client.py` | `./start_pi_hub.sh`, `./start_pi_client.sh …` |
-| Android 10+ | Native app in `android/` (see [android/README.md](android/README.md)) | Install the APK from Android Studio |
+| PC (Windows 10/11) | Python 3.11+ and Edge (already installed) | Double-click `Start_Enterprise.bat` |
+| Raspberry Pi OS (Bookworm, desktop) | `git clone` this repository, then `chmod +x start_meridian.sh` | `./start_meridian.sh` (add `--kiosk` for full screen) |
+| Android 10+ | Install `MeridianWorkspace.apk` | Open **Meridian Workspace** |
 
-The hub assigns the encryption level from the route, not from the device. The browser, `Pi_Client.py` and the Android app all derive the same keys:
+`--install-shortcut` adds a desktop and menu shortcut on the PC or Pi.
+
+### How the devices find each other
+
+1. The PC and Pi launcher (`Meridian_App.py`) first looks for a hub on the local network for 3 seconds. Discovery uses mDNS / DNS-SD, the "zero-configuration DNS" that printers and Chromecasts use.
+   - If a hub is found, the launcher opens the workspace from it.
+   - If none is found, that machine becomes the hub. It serves TLS 1.3 on port 55443 and announces itself as `meridian-hub.local`, with the service type `_meridian-hub._tcp`.
+2. The Android app listens for the same announcement on Wi-Fi and lists the hub. One tap connects.
+3. The announcement carries the **hub key pin**: the base64 SHA-256 of the hub's public key. Each app accepts the hub's self-signed certificate only if it carries exactly that key.
+   - On PC and Pi, this is Chromium's `--ignore-certificate-errors-spki-list` in a dedicated app profile.
+   - On Android, the app checks the key in the WebView's certificate callback.
+   - No certificate has to be imported anywhere, and no other certificate is accepted.
+4. Multicast DNS is not authenticated. Each app therefore remembers a hub's key the first time you trust it (trust on first use, like SSH) and refuses that hub if its key ever changes.
+   - The hub prints its pin when it starts, so you can compare the pin once on each device.
+   - `Hub_Setup.py` renews the certificate when the IP address changes, but always keeps the same private key. The pin therefore never changes.
+
+Typing an address still works when multicast is blocked, for example on guest Wi-Fi with client isolation:
+- PC or Pi: `Meridian_App.py --address 192.168.1.20 --pin <pin>`
+- Android: tap **Enter an address instead**.
+
+### Presentation presets
+
+The launcher starts the hub with `--presets`, so the sign-in page shows a **Presentation presets** panel with tabs for IT, HR, Sales and Corvane.
+- One tap on a Meridian worker fills in their email and lab password visibly and signs in through Meridian SSO.
+- One tap on a Corvane worker runs the full SAML 2.0 round trip. The Corvane identity provider page appears, fills in the password and signs in, then posts the signed assertion back to Meridian.
+
+Presets publish every lab password to anyone who can reach the hub. Use them only for demos, and start the hub with `--no-presets` otherwise.
+
+### Firewall
+
+- **Windows:** the first time the hub starts, Windows asks whether Python may use the network. Allow it on **Private** networks. This covers port 55443 and the mDNS announcement. The Wi-Fi must be set to Private.
+- **Raspberry Pi OS:** has no firewall by default. With `ufw`, run `sudo ufw allow 55443/tcp` and `sudo ufw allow 5353/udp`.
+
+### Encryption per route (the same on every device)
 
 | Route | Level | Cipher |
 | --- | --- | --- |
@@ -92,53 +127,18 @@ The hub assigns the encryption level from the route, not from the device. The br
 | Chat between two Meridian departments | 2 | AES-256-GCM |
 | Chat with Corvane Logistics | 3 | AES-256-GCM. Meridian senders must confirm. |
 
-All of this runs inside TLS 1.3, with a session key from ephemeral ECDH P-256.
+All of this runs inside TLS 1.3, with a fresh session key from ephemeral ECDH P-256 at every sign-in.
 
-### 1. Start one hub
+### Headless Pi
 
-Run the hub on either the PC or the Raspberry Pi. Every other device connects to it.
+A Pi without a desktop can use the terminal chat client. It needs only `cryptography` and `zeroconf`, and finds the hub by itself:
 
-- **PC:** double-click `Start_Enterprise_Hub.bat`.
-- **Raspberry Pi** (Raspberry Pi OS Bookworm, Python 3.11): copy or `git clone` this repository to the Pi, then run `chmod +x start_pi_hub.sh start_pi_client.sh` and `./start_pi_hub.sh`. With the hub on the Pi, the Pi and the phone can chat without a PC.
-
-Both scripts run `Hub_Setup.py` first. It creates `certs/lan/server.crt`, valid for 30 days, whose subject alternative names include the machine's LAN IP addresses, its host name and `<hostname>.local`. It recreates the certificate when the IP address changes. It then prints:
-
-```
-Hub addresses for the Pi and Android clients:
-  https://192.168.1.20:55443
-  https://pi-lab.local:55443
-Hub certificate SHA-256 fingerprint (pin this on every client):
-  AB:CD:…
+```sh
+./start_pi_client.sh --email priya.raman@meridian-dynamics.example
+./start_pi_client.sh --partner --email lea.fischer@corvane-logistics.example
 ```
 
-The hub prints the same fingerprint again when it starts. The worker accounts and lab passwords are printed too, or run `Enterprise_App.py --show-accounts`.
-
-**Firewall.**
-- On a Windows hub, allow inbound TCP 55443 once, from an administrator PowerShell:
-
-  ```powershell
-  New-NetFirewallRule -DisplayName "Enterprise Simulator hub" -Direction Inbound -Protocol TCP -LocalPort 55443 -Action Allow -Profile Private
-  ```
-
-  The Wi-Fi network must use the Private profile.
-- Raspberry Pi OS has no firewall enabled by default. If you use `ufw`, run `sudo ufw allow 55443/tcp`.
-
-### 2. Connect the clients
-
-- **PC browser:** open `https://localhost:55443` on the hub PC, or `https://<hub-ip>:55443` from another PC. Browsers need the certificate trusted once. Import `certs/lan/server.crt` into the trusted roots for the lab, and remove it afterwards.
-- **Raspberry Pi terminal client.** It needs only `cryptography`; `start_pi_client.sh` creates `.venv-client` on first run.
-
-  ```sh
-  ./start_pi_client.sh --hub 192.168.1.20 --pin "AB:CD:…" --email priya.raman@meridian-dynamics.example
-  ./start_pi_client.sh --hub 192.168.1.20 --pin "AB:CD:…" --partner --email lea.fischer@corvane-logistics.example
-  ```
-
-  Instead of `--pin`, `--cert hub.crt` pins a copied certificate file. Inside the chat, use `/channels`, `/join <n>`, `/who` and `/quit`. Level 3 messages ask for confirmation before they leave the enterprise.
-- **Android:** enter the hub address, the fingerprint, the email and the password. Tick **Corvane Logistics** for SAML partner sign-in.
-
-The Pi and Android clients pin the hub certificate by fingerprint, so they need no certificate import. They refuse anything but TLS 1.3. When the certificate is renewed after 30 days or an IP change, copy the new fingerprint to each client.
-
-One hub per lab: two hubs do not exchange messages with each other. Every device must point at the same hub.
+Use one hub per lab: two hubs do not exchange messages with each other.
 
 ## Verification
 
