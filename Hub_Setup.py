@@ -18,11 +18,14 @@ from enterprise_client import certificate_fingerprint, pretty_pin
 
 
 def lan_addresses():
+    """Usable IPv4 addresses, the one on the default route first (others may be VPN or VM adapters)."""
+    primary = None
     found = set()
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         probe.connect(('192.0.2.1', 9))  # No packet is sent; this only selects the outgoing interface.
-        found.add(probe.getsockname()[0])
+        primary = probe.getsockname()[0]
+        found.add(primary)
     except OSError:
         pass
     finally:
@@ -32,9 +35,10 @@ def lan_addresses():
             found.add(info[4][0])
     except OSError:
         pass
-    return sorted(address for address in found
-                  if not ipaddress.ip_address(address).is_loopback
-                  and not ipaddress.ip_address(address).is_link_local)
+    usable = sorted(address for address in found
+                    if not ipaddress.ip_address(address).is_loopback
+                    and not ipaddress.ip_address(address).is_link_local)
+    return sorted(usable, key=lambda address: address != primary)
 
 
 def covers(cert_path, ips, names):
@@ -56,7 +60,7 @@ def main():
     parser.add_argument('--force', action='store_true')
     args = parser.parse_args()
 
-    ips = sorted(set(lan_addresses()) | set(args.ip))
+    ips = list(dict.fromkeys([*lan_addresses(), *args.ip]))
     host = socket.gethostname().lower()
     names = sorted({host, f'{host}.local', *args.dns})
     folder = Path(args.out)
@@ -65,8 +69,8 @@ def main():
         create_certificate(folder, force=True, dns_names=names, ip_addresses=ips)
     pin = certificate_fingerprint(cert)
     print('Hub addresses for the Pi and Android clients:')
-    for address in [*ips, f'{host}.local']:
-        print(f'  https://{address}:{args.port}')
+    for index, address in enumerate([*ips, f'{host}.local']):
+        print(f'  https://{address}:{args.port}' + ('   <- default network interface' if index == 0 and ips else ''))
     print(f'Hub certificate SHA-256 fingerprint (pin this on every client):\n  {pretty_pin(pin)}')
     print(f'Certificate valid until {x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc:%Y-%m-%d}.')
 

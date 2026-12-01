@@ -74,22 +74,80 @@ SQLite stores ciphertext for record fields, message bodies, sender and recipient
 
 The gateway is trusted to decrypt and route messages. The partner workspace models an external identity on the same gateway. Delivery stays inside the simulator. The lab authenticates individual workers, but authorisation is per workspace: every worker in a department has the same access. It does not implement roles, physical network segments, or end-to-end encryption between browsers. The tier choices are configured policy. Their performance impact has yet to be measured.
 
-## Raspberry Pi and Android
+## PC, Raspberry Pi and Android on one LAN
 
-Run the Python gateway on Raspberry Pi OS. Use a certificate whose subject alternative name matches the Pi's LAN hostname or IP address. The existing certificate generator accepts repeatable `--dns` and `--ip` options for lab testing. Use a certificate chain Android trusts for Chrome testing.
+Three clients chat through one hub with the same protocol. [PROTOCOL.md](PROTOCOL.md) describes it.
 
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python Enterprise_App.py --show-accounts
-python Enterprise_App.py --host 0.0.0.0 --cert /path/to/server-chain.pem --key-file /path/to/server.key
+| Device | Client | Start |
+| --- | --- | --- |
+| PC (Windows) | Browser UI, plus the hub itself | `Start_Enterprise_Hub.bat` |
+| Raspberry Pi OS | Hub (optional) and/or the terminal client `Pi_Client.py` | `./start_pi_hub.sh`, `./start_pi_client.sh …` |
+| Android 10+ | Native app in `android/` (see [android/README.md](android/README.md)) | Install the APK from Android Studio |
+
+The hub assigns the encryption level from the route, not from the device. The browser, `Pi_Client.py` and the Android app all derive the same keys:
+
+| Route | Level | Cipher |
+| --- | --- | --- |
+| Same-department chat and records | 1 | AES-128-GCM |
+| Chat between two Meridian departments | 2 | AES-256-GCM |
+| Chat with Corvane Logistics | 3 | AES-256-GCM. Meridian senders must confirm. |
+
+All of this runs inside TLS 1.3, with a session key from ephemeral ECDH P-256.
+
+### 1. Start one hub
+
+Run the hub on either the PC or the Raspberry Pi. Every other device connects to it.
+
+- **PC:** double-click `Start_Enterprise_Hub.bat`.
+- **Raspberry Pi** (Raspberry Pi OS Bookworm, Python 3.11): copy or `git clone` this repository to the Pi, then run `chmod +x start_pi_hub.sh start_pi_client.sh` and `./start_pi_hub.sh`. With the hub on the Pi, the Pi and the phone can chat without a PC.
+
+Both scripts run `Hub_Setup.py` first. It creates `certs/lan/server.crt`, valid for 30 days, whose subject alternative names include the machine's LAN IP addresses, its host name and `<hostname>.local`. It recreates the certificate when the IP address changes. It then prints:
+
+```
+Hub addresses for the Pi and Android clients:
+  https://192.168.1.20:55443
+  https://pi-lab.local:55443
+Hub certificate SHA-256 fingerprint (pin this on every client):
+  AB:CD:…
 ```
 
-On the same lab LAN, open the matching HTTPS address on Android Chrome, for example `https://pi-lab.example:55443`. Sign in as workers from different departments using separate browser profiles or private windows. The Pi hosts the simulator and Android runs the browser client. Use a separate device or browser session for the partner when tracing the simulated boundary.
+The hub prints the same fingerprint again when it starts. The worker accounts and lab passwords are printed too, or run `Enterprise_App.py --show-accounts`.
+
+**Firewall.**
+- On a Windows hub, allow inbound TCP 55443 once, from an administrator PowerShell:
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "Enterprise Simulator hub" -Direction Inbound -Protocol TCP -LocalPort 55443 -Action Allow -Profile Private
+  ```
+
+  The Wi-Fi network must use the Private profile.
+- Raspberry Pi OS has no firewall enabled by default. If you use `ufw`, run `sudo ufw allow 55443/tcp`.
+
+### 2. Connect the clients
+
+- **PC browser:** open `https://localhost:55443` on the hub PC, or `https://<hub-ip>:55443` from another PC. Browsers need the certificate trusted once. Import `certs/lan/server.crt` into the trusted roots for the lab, and remove it afterwards.
+- **Raspberry Pi terminal client.** It needs only `cryptography`; `start_pi_client.sh` creates `.venv-client` on first run.
+
+  ```sh
+  ./start_pi_client.sh --hub 192.168.1.20 --pin "AB:CD:…" --email priya.raman@meridian-dynamics.example
+  ./start_pi_client.sh --hub 192.168.1.20 --pin "AB:CD:…" --partner --email lea.fischer@corvane-logistics.example
+  ```
+
+  Instead of `--pin`, `--cert hub.crt` pins a copied certificate file. Inside the chat, use `/channels`, `/join <n>`, `/who` and `/quit`. Level 3 messages ask for confirmation before they leave the enterprise.
+- **Android:** enter the hub address, the fingerprint, the email and the password. Tick **Corvane Logistics** for SAML partner sign-in.
+
+The Pi and Android clients pin the hub certificate by fingerprint, so they need no certificate import. They refuse anything but TLS 1.3. When the certificate is renewed after 30 days or an IP change, copy the new fingerprint to each client.
+
+One hub per lab: two hubs do not exchange messages with each other. Every device must point at the same hub.
 
 ## Verification
 
 ```sh
-python -m unittest -v test_enterprise
+python -m unittest -v test_enterprise test_interop
 ```
+
+`test_interop.py` performs these checks:
+- The Python client and the Android Java core (compiled with a desktop JDK when `javac` is available) reproduce `interop/vectors.json`.
+- The hub's own store opens what the clients seal.
+- Pi clients and the Java core sign in to a live TLS 1.3 hub through SSO and SAML.
+- Messages pass between them on Levels 1, 2 and 3.
