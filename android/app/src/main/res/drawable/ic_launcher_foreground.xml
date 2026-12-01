@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A padlock with an M: the hub key that every Meridian device pins. -->
+<!-- Meridian Workspace logo: a shield with a keyhole, for the hub key every device pins. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:strokeColor="#F8DFAC" android:strokeWidth="5" android:strokeLineCap="round"
-        android:pathData="M42,50 V42 A12,12 0 0 1 66,42 V50" />
-    <path android:fillColor="#FFFFFF" android:pathData="M36,50 H72 A4,4 0 0 1 76,54 V76 A4,4 0 0 1 72,80 H36 A4,4 0 0 1 32,76 V54 A4,4 0 0 1 36,50 Z" />
-    <path android:strokeColor="#5142A6" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:pathData="M43,73 V58 L54,68 L65,58 V73" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,25 L77,33.5 V52 C77,67.5 67,78.5 54,83 C41,78.5 31,67.5 31,52 V33.5 Z" />
+    <path android:strokeColor="#F8DFAC" android:strokeWidth="2.5"
+        android:pathData="M54,31 L71.5,37.5 V52 C71.5,64 64,72.8 54,76.8 C44,72.8 36.5,64 36.5,52 V37.5 Z" />
+    <path android:fillColor="#5142A6"
+        android:pathData="M47.5,50 A6.5,6.5 0 1,1 58.2,55 L60,66 H48 L49.8,55 A6.5,6.5 0 0,1 47.5,50 Z" />
 </vector>

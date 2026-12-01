@@ -32,6 +32,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -319,6 +320,10 @@ class MainActivity : Activity() {
             setPadding(dp(22), dp(26), dp(22), dp(24))
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(BRAND_DARK, BRAND, BRAND_END))
                 .apply { cornerRadius = dp(22).toFloat() }
+            addView(ImageView(context).apply {
+                setImageResource(R.mipmap.ic_launcher)
+                contentDescription = "Meridian Workspace logo"
+            }, LinearLayout.LayoutParams(dp(60), dp(60)).apply { bottomMargin = dp(14) })
             addView(text("MERIDIAN DYNAMICS", 12f, GOLD, bold = true, spacing = .12f))
             addView(text("Secure Workspace", 30f, Color.WHITE, bold = true).apply { setPadding(0, dp(6), 0, dp(6)) })
             addView(text("IT, HR, Sales and Corvane Logistics on one encrypted hub. TLS 1.3, a fresh ECDH " +
