@@ -723,12 +723,14 @@ async function openMessages(route, messages, directory) {
 
 // Re-wrap the keys of messages this device can read for member devices that are missing them
 // (a colleague's new phone, a Pi added later). The hub never sees the message keys in clear.
+// Only devices verified on this device get history, so a device the hub invents gets nothing.
 async function shareMissingKeys(route, opened, directory, attempted, signal) {
   if (route.level === 3) return 0;  // Level 3 history is never re-shared: that would undo forward secrecy.
   const share = {};
   for (const item of opened) {
     if (item.state !== 'e2e' || Object.keys(share).length >= 60) continue;
     const missing = directory.filter(device => !item.message.e2e.keys[device.id]
+      && e2e.isVerified(session.device, device.id)
       && !attempted.has(`${item.message.id}|${device.id}`));
     if (!missing.length) continue;
     missing.forEach(device => attempted.add(`${item.message.id}|${device.id}`));
@@ -769,7 +771,7 @@ const messageBadges = {
 };
 const unverifiedBadge = '<span class="e2e-badge locked" title="Compare this sender\'s safety code">Unverified sender</span>';
 const messageBodies = {
-  locked: 'Sent before this device joined. Waiting for another member device to share the key.',
+  locked: 'Sent before this device joined. It unlocks once a colleague verifies this device\'s safety code with the channel open.',
   retired: 'Unreadable here: its 24-hour Level 3 key was deleted (forward secrecy).',
   invalid: 'This message failed its signature or decryption check and was not shown.',
 };

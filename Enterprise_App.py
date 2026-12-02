@@ -296,7 +296,7 @@ class Enterprise:
             if payload.get('confirmed') is not True:
                 raise RequestError(422, 'Confirm delivery to the external partner.')
             with self.lock:
-                last = self.fresh.get(session, 0.0)
+                last = self.fresh.get(session, float('-inf'))
             if time.monotonic() - last > STEP_UP_SECONDS:
                 raise RequestError(428, 'For Level 3, enter your password again '
                                         f'(your last check was over {STEP_UP_SECONDS // 60} minutes ago).')

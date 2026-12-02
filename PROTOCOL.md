@@ -108,7 +108,7 @@ The hub checks the format, that `device` belongs to the signed-in author, that e
 
 **Opening a message.** A receiver looks up the sending device in the directory, requires that it belongs to `author`, verifies the signature, unwraps its own key, checks its length against the level and decrypts. Any failure shows the message as rejected. A message with no key for this device is "locked".
 
-**History for new devices.** A device that joins later cannot read older messages. Any member device that can read a message wraps its key for the missing devices and posts `{"share": {message id: {device id: wrapped key}}}` to the chat route. The hub adds only keys for channel devices that do not have one yet; it never replaces a key, and the signed ciphertext cannot change, so a bad share can only produce a key that fails to open the message.
+**History for new devices.** A device that joins later cannot read older messages. Any member device that can read a message wraps its key for missing devices **that a person verified on that member device** (by comparing safety codes) and posts `{"share": {message id: {device id: wrapped key}}}` to the chat route. The hub adds only keys for channel devices that do not have one yet; it never replaces a key, and the signed ciphertext cannot change, so a bad share can only produce a key that fails to open the message.
 
 ### Level 3: the partner boundary
 

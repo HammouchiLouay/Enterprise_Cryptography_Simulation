@@ -460,7 +460,7 @@ class HubClient:
         """Messages with 'message' filled in and 'security' set to 'e2e', 'legacy', 'locked' or 'invalid'.
 
         Readable messages whose key is missing for another member's newer device are re-wrapped for
-        that device, so a new device gets the history once any member device has been online.
+        that device once a person verified it here, so a verified new device gets the history.
         """
         result = self.json('GET', f'/api/data/{route["scope"]}', token=self.session['token'])
         rows = json.loads(open_bytes(self.secret, 'read', route['level'], route['scope'],
@@ -474,8 +474,9 @@ class HubClient:
             row['security'], row['message'], raw = open_e2e(self.device, row, route['scope'], directory)
             row['verified_sender'] = row['e2e']['device'] in self.device.verified | {self.device.id}
             if raw is not None and route['level'] != 3:
+                # History goes only to devices verified here, never to one the hub merely lists.
                 missing = {i: self.device.wrap(raw, d['enc']) for i, d in directory.items()
-                           if i not in row['e2e']['keys']}
+                           if i not in row['e2e']['keys'] and i in self.device.verified}
                 if missing and len(shares) < 60:
                     shares[row['id']] = missing
         if share and shares:

@@ -55,7 +55,7 @@ class Chat:
             marker = '>' if message.get('author') == self.client.session['user']['email'] else ' '
             security = message.get('security')
             locked = ('[not sent to this device: the sender has not verified it]' if self.route['level'] == 3
-                      else '[sent before this device joined; waiting for a member device to share the key]')
+                      else '[sent before this device joined; unlocks once a colleague verifies this device]')
             text = {'locked': locked,
                     'retired': '[unreadable: its short-lived Level 3 key was deleted (forward secrecy)]',
                     'invalid': '[REJECTED: signature or encryption check failed]'}.get(security, message.get('message'))

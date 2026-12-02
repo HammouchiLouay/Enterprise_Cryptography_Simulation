@@ -254,7 +254,10 @@ class EnterpriseIntegrationTests(unittest.TestCase):
         late = self.client('sales', device=laptop)
         mine = next(m for m in late.read(route, share=False) if m['id'] == sent['id'])
         self.assertEqual(mine['security'], 'locked')  # Sent before this device existed.
-        sales.read(route)  # An online member device re-wraps the key for the new device.
+        sales.read(route)  # Unverified: the hub listing a device is not enough to get history.
+        self.assertEqual(next(m for m in late.read(route) if m['id'] == sent['id'])['security'], 'locked')
+        sales.device.verify(laptop.id)
+        sales.read(route)  # A member device re-wraps the key for the verified new device.
         mine = next(m for m in late.read(route) if m['id'] == sent['id'])
         self.assertEqual((mine['security'], mine['message']), ('e2e', text))
         # Seeded history from before E2E is labelled as such.
@@ -316,7 +319,7 @@ class EnterpriseIntegrationTests(unittest.TestCase):
 
         # Step-up: a Meridian sender whose password check is older than 10 minutes must re-enter it.
         session = self.app.sessions[it.session['token']]
-        self.app.fresh[session] = 0.0
+        self.app.fresh[session] = float('-inf')  # Last password check long ago.
         with self.assertRaises(client_lib.HubError) as caught:
             it.send(route, 'Needs a fresh password', confirmed=True)
         self.assertEqual(caught.exception.status, 428)
